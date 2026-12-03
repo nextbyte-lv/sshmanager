@@ -28,32 +28,6 @@ pub struct SftpEntry {
     pub gid: Option<u32>,
 }
 
-// The recursive size of one directory. SFTP itself has no such attribute — a
-// directory's `size` in a listing is its own inode's size — so this is summed on
-// the remote by `du` over an exec channel (see `commands::sftp::sftp_dir_sizes`).
-#[derive(Debug, Clone, Serialize)]
-pub struct DirSize {
-    pub path: String,
-    pub bytes: u64,
-    // True when part of the tree was unreadable, making `bytes` a lower bound.
-    pub partial: bool,
-}
-
-// One user or group the host knows by name. SFTP v3 listings carry only the
-// numeric uid/gid — the names live in the host's account database, read over an
-// exec channel (see `commands::sftp::sftp_owner_names`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Account {
-    pub id: u32,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct OwnerNames {
-    pub users: Vec<Account>,
-    pub groups: Vec<Account>,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UploadEvent {
@@ -219,52 +193,27 @@ where
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let mut stack: Vec<(PathBuf, String)> = vec![(local_root.to_path_buf(), remote_root.to_string())];
-    let mut uploaded = 0u32;
-    let mut skipped = 0u32;
-    let mut failed = 0u32;
+    let mut tally = Tally::default();
 
     while let Some((local, remote)) = stack.pop() {
         let meta = match tokio::fs::metadata(&local).await {
             Ok(meta) => meta,
             Err(e) => {
-                failed += 1;
-                on_event(UploadEvent::FileError { path: remote, message: e.to_string() });
+                tally.fail(on_event, remote, e.to_string());
                 continue;
             }
         };
 
         if meta.is_dir() {
-            if let Err(source) = sftp.create_dir(&remote).await {
-                let refused = SshError::RemoteWrite { path: remote.clone(), source };
-                match sftp.metadata(&remote).await {
-                    // Already there and already a directory: creating it was
-                    // never the point, so the failure means nothing.
-                    Ok(remote_meta) if remote_meta.is_dir() => {}
-                    _ => {
-                        // A folder upload landing in a parent the login user
-                        // cannot write is the common failure here, and it is
-                        // exactly what sudo exists for. Same rule as the write,
-                        // delete and chmod paths: escalate only a refusal for
-                        // lack of permission, never a generic failure.
-                        let outcome = if refused.is_permission_denied() {
-                            elevate(Elevate::MakeDir { remote: remote.clone() }).await
-                        } else {
-                            Err(refused.to_string())
-                        };
-                        if let Err(message) = outcome {
-                            failed += 1;
-                            on_event(UploadEvent::FileError { path: remote, message });
-                            continue;
-                        }
-                    }
-                }
+            if let Err(message) = ensure_remote_dir(sftp, &remote, elevate).await {
+                tally.fail(on_event, remote, message);
+                continue;
             }
 
             let mut entries = match tokio::fs::read_dir(&local).await {
                 Ok(entries) => entries,
                 Err(e) => {
-                    failed += 1;
-                    on_event(UploadEvent::FileError { path: remote, message: e.to_string() });
+                    tally.fail(on_event, remote, e.to_string());
                     continue;
                 }
             };
@@ -274,8 +223,8 @@ where
             }
         } else {
             match upload_file(sftp, &local, &remote, &meta, on_event).await {
-                Ok(true) => uploaded += 1,
-                Ok(false) => skipped += 1,
+                Ok(true) => tally.uploaded += 1,
+                Ok(false) => tally.skipped += 1,
                 // A file inside a root-owned directory — including one this walk
                 // just had to create under sudo — is refused the same way its
                 // parent was, so it takes the same retry.
@@ -285,25 +234,63 @@ where
                         // retry reports its own progress, so all that is missing
                         // is the file's ending.
                         Ok(()) => {
-                            uploaded += 1;
+                            tally.uploaded += 1;
                             on_event(UploadEvent::FileDone { path: remote });
                         }
-                        Err(message) => {
-                            failed += 1;
-                            on_event(UploadEvent::FileError { path: remote, message });
-                        }
+                        Err(message) => tally.fail(on_event, remote, message),
                     }
                 }
-                Err(e) => {
-                    failed += 1;
-                    on_event(UploadEvent::FileError { path: remote, message: e.to_string() });
-                }
+                Err(e) => tally.fail(on_event, remote, e.to_string()),
             }
         }
     }
 
-    on_event(UploadEvent::Done { uploaded, skipped, failed });
+    on_event(tally.done());
     Ok(())
+}
+
+// What `upload_path` has done so far, reported as its closing `Done` event.
+#[derive(Default)]
+struct Tally {
+    uploaded: u32,
+    skipped: u32,
+    failed: u32,
+}
+
+impl Tally {
+    // Counts one entry as failed and tells the panel which one and why.
+    fn fail(&mut self, on_event: &impl Fn(UploadEvent), path: String, message: String) {
+        self.failed += 1;
+        on_event(UploadEvent::FileError { path, message });
+    }
+
+    fn done(self) -> UploadEvent {
+        UploadEvent::Done { uploaded: self.uploaded, skipped: self.skipped, failed: self.failed }
+    }
+}
+
+// Makes sure `remote` exists as a directory, creating it — under sudo if the
+// server refuses for lack of permission — when it doesn't.
+async fn ensure_remote_dir<F, Fut>(sftp: &SftpSession, remote: &str, elevate: &F) -> Result<(), String>
+where
+    F: Fn(Elevate) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let Err(source) = sftp.create_dir(remote).await else {
+        return Ok(());
+    };
+    let refused = SshError::RemoteWrite { path: remote.to_string(), source };
+    match sftp.metadata(remote).await {
+        // Already there and already a directory: creating it was never the
+        // point, so the failure means nothing.
+        Ok(remote_meta) if remote_meta.is_dir() => Ok(()),
+        // A folder upload landing in a parent the login user cannot write is the
+        // common failure here, and it is exactly what sudo exists for. Same rule
+        // as the write, delete and chmod paths: escalate only a refusal for lack
+        // of permission, never a generic failure.
+        _ if refused.is_permission_denied() => elevate(Elevate::MakeDir { remote: remote.to_string() }).await,
+        _ => Err(refused.to_string()),
+    }
 }
 
 // What an upload is about to move, counted before it starts. `upload_path`

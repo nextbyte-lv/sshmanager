@@ -67,7 +67,7 @@ pub fn run() {
             commands::sftp::sftp_set_mode,
             commands::sftp::sftp_set_owner,
             commands::sftp::sftp_owner_names,
-            commands::sftp::sftp_open_file,
+            commands::sftp::edit::sftp_open_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
