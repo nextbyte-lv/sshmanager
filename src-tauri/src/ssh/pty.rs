@@ -246,8 +246,7 @@ pub async fn open(
                         message: format!("connection lost, reconnect failed after {MAX_RECONNECT_ATTEMPTS} attempts"),
                     });
                     if let Some(state) = app.try_state::<AppState>() {
-                        state.sessions.lock().unwrap().remove(&session_id);
-                        state.drop_session_caches(&session_id);
+                        state.forget_session(&session_id);
                     }
                     break 'connection;
                 }

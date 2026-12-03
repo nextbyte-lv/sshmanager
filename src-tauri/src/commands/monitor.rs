@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,7 @@ use crate::ssh;
 use crate::state::{AppState, MonitorState};
 
 use super::remote::{last_error_line, run_with_sudo, run_with_sudo_output, shell_quote};
-use super::CommandResult;
+use super::{CommandError, CommandResult};
 
 // `exec::run` waits on the channel until it ends, with no deadline of its own, so
 // a `df` blocked on a dead NFS mount would leave the poll pending forever and the
@@ -32,13 +33,33 @@ const STALE_BASELINE: Duration = Duration::from_secs(15);
 // enough not to be felt as a stall.
 const PRIME_GAP: Duration = Duration::from_millis(300);
 
+// For the one-shot commands (kill, ports, memory modules): each is a single short
+// command, so the sample's allowance is generous here too.
+const COMMAND_TIMEOUT: Duration = SAMPLE_TIMEOUT;
+const LATE: &str = "the host did not answer in time";
+
+async fn exec(ssh: &SshHandle, command: &str) -> CommandResult<ssh::exec::ExecOutput> {
+    Ok(ssh::exec::run(ssh, command, None).await?)
+}
+
+// `exec::run` has no deadline of its own, so every remote call in this file goes
+// through here. Several run while the session's monitor mutex is held, where a hung
+// command would queue every later poll behind it forever.
+async fn within<T, E: From<String>>(
+    limit: Duration,
+    late: &str,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    tokio::time::timeout(limit, work).await.map_err(|_| E::from(late.to_string()))?
+}
+
 // Every collection goes through here, so the timeout cannot be forgotten on one of
 // the paths.
 async fn collect(ssh: &SshHandle) -> Result<RawSample, String> {
-    tokio::time::timeout(SAMPLE_TIMEOUT, monitor::collect(ssh))
-        .await
-        .map_err(|_| "the host did not answer in time — a hung network mount will do this".to_string())?
-        .map_err(|e| e.to_string())
+    within(SAMPLE_TIMEOUT, "the host did not answer in time — a hung network mount will do this", async {
+        monitor::collect(ssh).await.map_err(|e| e.to_string())
+    })
+    .await
 }
 
 /// Runs a collector's privileged fragment under `sudo sh -c` and hands its stdout
@@ -56,7 +77,12 @@ async fn escalate_fragment(
     merge: impl FnOnce(&str) -> bool,
 ) -> Result<(), String> {
     let args = format!("sh -c {}", shell_quote(fragment));
-    let output = run_with_sudo_output(state, session_id, &args).await?;
+    let output = within(
+        SAMPLE_TIMEOUT,
+        "sudo did not answer in time",
+        run_with_sudo_output(state, session_id, &args),
+    )
+    .await?;
     if merge(&output.stdout) {
         return Ok(());
     }
@@ -203,7 +229,7 @@ pub async fn monitor_kill(
     let (ssh, _) = state.session_ssh(&session_id)?;
 
     // `pid` is a u32, so it renders as digits and nothing here needs quoting.
-    let stat = ssh::exec::run(&ssh, &format!("cat /proc/{pid}/stat"), None).await?;
+    let stat = within(COMMAND_TIMEOUT, LATE, exec(&ssh, &format!("cat /proc/{pid}/stat"))).await?;
     let live = monitor::starttime_of(&stat.stdout)
         .ok_or_else(|| format!("process {pid} is no longer running"))?;
     if live != start_ticks {
@@ -214,7 +240,7 @@ pub async fn monitor_kill(
     }
 
     let command = format!("kill -{} {}", signal.name(), pid);
-    let attempt = ssh::exec::run(&ssh, &command, None).await?;
+    let attempt = within(COMMAND_TIMEOUT, LATE, exec(&ssh, &command)).await?;
     if attempt.status == 0 {
         return Ok(());
     }
@@ -222,7 +248,7 @@ pub async fn monitor_kill(
 
     // Someone else's process: the same escalation the SFTP write path uses, which
     // already declines to offer a key passphrase to sudo.
-    run_with_sudo(&state, &session_id, &command)
+    within(COMMAND_TIMEOUT, "sudo did not answer in time", run_with_sudo(&state, &session_id, &command))
         .await
         .map_err(|reason| format!("could not signal {pid} ({refusal}), and sudo could not either: {reason}"))?;
     Ok(())
@@ -241,12 +267,12 @@ pub async fn monitor_ports(
     // Probe-and-fall-back on stdout rather than exit status, the shape
     // `sftp_dir_sizes` uses for `du -b` vs `du -k`: `ss` exits nonzero on a host
     // where it cannot name every process, yet still prints every socket.
-    let ss = ssh::exec::run(&ssh, "ss -H -tulpn", None).await?;
+    let ss = within(COMMAND_TIMEOUT, LATE, exec(&ssh, "ss -H -tulpn")).await?;
     if !ss.stdout.trim().is_empty() {
         return Ok(monitor::parse_ss(&ss.stdout));
     }
 
-    let netstat = ssh::exec::run(&ssh, "netstat -tulpn", None).await?;
+    let netstat = within(COMMAND_TIMEOUT, LATE, exec(&ssh, "netstat -tulpn")).await?;
     if !netstat.stdout.trim().is_empty() {
         return Ok(monitor::parse_netstat(&netstat.stdout));
     }
@@ -273,7 +299,7 @@ pub async fn monitor_memory_modules(
     session_id: String,
 ) -> CommandResult<MemoryInventory> {
     let (ssh, _) = state.session_ssh(&session_id)?;
-    let mut raw = dimms::collect(&ssh).await?;
+    let mut raw = within(COMMAND_TIMEOUT, LATE, async { Ok::<_, CommandError>(dimms::collect(&ssh).await?) }).await?;
 
     let mut escalation_failure = None;
     if raw.is_empty() {

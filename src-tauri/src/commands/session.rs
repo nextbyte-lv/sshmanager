@@ -52,11 +52,9 @@ pub fn resize_session(state: State<'_, AppState>, session_id: String, cols: u16,
 
 #[tauri::command]
 pub fn close_session(state: State<'_, AppState>, session_id: String) -> CommandResult<()> {
-    if let Some(session) = state.sessions.lock().unwrap().remove(&session_id) {
+    if let Some(session) = state.forget_session(&session_id) {
         let _ = session.cmd_tx.send(SessionCommand::Close);
     }
-    state.drop_session_caches(&session_id);
-    state.watched_files.lock().unwrap().retain(|_, watched| watched.session_id != session_id);
     Ok(())
 }
 

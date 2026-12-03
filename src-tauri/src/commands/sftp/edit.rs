@@ -55,7 +55,9 @@ pub async fn sftp_open_file(
     if let Some(parent) = local_path.parent() {
         let parent = parent.to_path_buf();
         let mut dirs = state.watched_dirs.lock().unwrap();
-        if dirs.insert(parent.clone()) {
+        // Recorded only once the watch is armed: a failed `watch()` must leave the
+        // directory unrecorded, or no later open would ever try to arm it again.
+        if !dirs.contains(&parent) {
             state
                 .file_watcher
                 .lock()
@@ -63,6 +65,7 @@ pub async fn sftp_open_file(
                 .watcher()
                 .watch(&parent, notify::RecursiveMode::NonRecursive)
                 .map_err(|e| e.to_string())?;
+            dirs.insert(parent);
         }
     }
 

@@ -786,34 +786,34 @@ Three read-only reviews (core/session, SFTP, monitor/updates/dimms) merged into 
 Baseline before starting: `cargo check` clean, 59 tests pass.
 
 ## Step 1: shared foundation (sequential; everything else builds on it)
-- [ ] `ssh::client::SshHandle` type alias (long `Arc<Handle<Client>>` form is spelled 12x) + `client::disconnect(&h)` (3 identical calls)
-- [ ] `AppState` helpers in `state.rs`: `ssh(sid)`, `send(sid, cmd)`, `drop_session_caches(sid)` (sftp + monitor, the trap CLAUDE.md warns about, now written 3x)
-- [ ] New `commands/remote.rs`: move `session_ssh`, `sudo_password` (+ new `sudo_credentials`), `run_with_sudo(_output)`, `shell_quote`, `last_error_line` out of `commands/sftp.rs`; `parse_id` once in `commands/mod.rs`
-- [ ] Rename `SshError::Monitor` → `SshError::Collector` (same `{0}` display)
+- [x] `ssh::client::SshHandle` type alias (long `Arc<Handle<Client>>` form is spelled 12x) + `client::disconnect(&h)` (3 identical calls)
+- [x] `AppState` helpers in `state.rs`: `ssh(sid)`, `send(sid, cmd)`, `drop_session_caches(sid)` (sftp + monitor, the trap CLAUDE.md warns about, now written 3x)
+- [x] New `commands/remote.rs`: move `session_ssh`, `sudo_password` (+ new `sudo_credentials`), `run_with_sudo(_output)`, `shell_quote`, `last_error_line` out of `commands/sftp.rs`; `parse_id` once in `commands/mod.rs`
+- [x] Rename `SshError::Monitor` → `SshError::Collector` (same `{0}` display)
 
 ## Step 2: per-area (parallel, disjoint files)
 **Core** (`commands/session.rs`, `connections.rs`, `storage/`, `secrets/`)
-- [ ] `AuthType::secret_kind()`, `secrets::profile_secret(p)` / `set_profile_secret(p, s)` (6 hand-built lookups)
-- [ ] `ConnectionProfile::new(id, input)` / `apply(input)` / `From<&ConnectionProfile> for ConnectionInput` (4 copies)
-- [ ] `ConnectionsStore::update(id, f)` (4x find-mutate-persist-clone)
+- [x] `AuthType::secret_kind()`, `secrets::profile_secret(p)` / `set_profile_secret(p, s)` (6 hand-built lookups)
+- [x] `ConnectionProfile::new(id, input)` / `apply(input)` / `From<&ConnectionProfile> for ConnectionInput` (4 copies)
+- [x] `ConnectionsStore::update(id, f)` (4x find-mutate-persist-clone)
 
 **SFTP** (`ssh/sftp.rs`, `commands/sftp.rs`)
-- [ ] `sudo_put_via_staging`: the stage + `sudo cp` + `rm` sequence written twice (drifted; see behaviour note)
-- [ ] `or_sudo` / `sudo_or_explain` (4x try-SFTP-then-sudo, 3x elevated_* bodies); `refuse_fs_root` (3x)
-- [ ] `upload_path` (~100 lines): `Tally` + `ensure_remote_dir`
-- [ ] Split: `commands/sftp/{mod,edit,elevate}.rs`; exec-based du/accounts parsing → `ssh/hostinfo.rs`
+- [x] `sudo_put_via_staging`: the stage + `sudo cp` + `rm` sequence written twice (drifted; see behaviour note)
+- [x] `or_sudo` / `sudo_or_explain` (4x try-SFTP-then-sudo, 3x elevated_* bodies); `refuse_fs_root` (3x)
+- [x] `upload_path` (~100 lines): `Tally` + `ensure_remote_dir`
+- [x] Split: `commands/sftp/{mod,edit,elevate}.rs`; exec-based du/accounts parsing → `ssh/hostinfo.rs` (after moving `shell_quote`/`last_error_line` into `ssh/exec.rs`)
 
 **Monitor** (`ssh/monitor.rs`, `dimms.rs`, `updates.rs`, `commands/monitor.rs`, `commands/updates.rs`)
-- [ ] `ssh/collector.rs`: `run_script` (CRLF + stdin to bare `sh`), `split_sections`, `Sections::get/opt`, `complete() -> Result<_, Incomplete>` (pipeline copied 3x)
-- [ ] `escalate_fragment` in `commands/monitor.rs` (sudo-fragment-then-merge written 2x)
-- [ ] Split `monitor.rs` (1789 lines) → `ssh/monitor/{mod,raw,snapshot,ports}.rs`; diff helpers `rate`, `percent`, `mem_bytes`
-- [ ] Test `assert_login_shell_safe` for `monitor::PRIVILEGED_COMMAND` and `HostAction::command()`
-- [ ] Clippy `is_some_and` at `updates.rs:186`; fix wrong comment `dimms.rs:369`
+- [x] `ssh/collector.rs`: `run_script` (CRLF + stdin to bare `sh`), `split_sections`, `Sections::get/opt`, `complete() -> Result<_, Incomplete>` (pipeline copied 3x)
+- [x] `escalate_fragment` in `commands/monitor.rs` (sudo-fragment-then-merge written 2x)
+- [x] Split `monitor.rs` (1789 lines) → `ssh/monitor/{mod,raw,snapshot,ports}.rs`; diff helpers `rate`, `percent`, `mem_bytes`
+- [x] Test `assert_login_shell_safe` for `monitor::PRIVILEGED_COMMAND` and `HostAction::command()`
+- [x] Clippy `is_some_and` at `updates.rs:186`; fix wrong comment `dimms.rs:369`
 
 ## Step 3: verification
-- [ ] `cargo check`, `cargo clippy --all-targets`, `cargo test` (same 59+ pass)
-- [ ] Independent diff review for behaviour drift (error strings byte-identical)
-- [ ] Update CLAUDE.md / lessons.md paths that move (`ssh/monitor.rs`, `commands/sftp.rs` sudo_password)
+- [x] `cargo check`, `cargo clippy --all-targets`, `cargo test` (same 59+ pass)
+- [x] Independent diff review for behaviour drift (error strings byte-identical)
+- [x] Update CLAUDE.md / lessons.md paths that move (`ssh/monitor.rs`, `commands/sftp.rs` sudo_password)
 - [ ] Live check in `npm run tauri dev` (user): connect/reconnect, SFTP elevated ops, monitor elevated, updates
 
 ## Deliberately NOT doing
@@ -821,3 +821,20 @@ Baseline before starting: `cargo check` clean, 59 tests pass.
 - Splitting `pty::open`'s reconnect task: medium risk, no tests, labelled-break semantics are subtle
 - Merging the `users:((` parsers in `parse_sockets`/`parse_ss`: different field shapes
 - Swapping `std::Mutex` maps for tokio ones / merging AppState maps
+
+## Step 4: bug fixes found by the review (separate commit)
+- [x] `connections.json` that cannot be read/parsed is renamed to `connections.json.corrupt-<secs>` before starting empty (was: next save overwrote it). If the rename fails, every save is refused (`StorageError::SaveBlocked`).
+- [x] `persist` writes `connections.json.tmp` then renames over the original
+- [x] Privileged write leaked `/tmp/.sshmanager-<uuid>` when staging failed (fixed by the staging dedup, commit 03a7aa5)
+- [x] `AppState::forget_session`: a reconnect that gives up now also drops the session's watched files (only `close_session` did)
+- [x] A watched dir is recorded only after `watch()` succeeds, so a failed watch is retried on the next open
+- [x] Monitor commands: one `within(limit, msg, fut)` deadline helper; added to the sudo escalation (runs under the monitor mutex), kill, ports and memory modules
+
+## Review
+- Executed as: 3 parallel read-only reviews → shared foundation (by hand) → 3 parallel refactor agents in separate git worktrees on disjoint files → merge → follow-ups → an independent reviewer over the whole diff (`ff76bb3..`): no unintended behaviour change found.
+- Error strings: `CommandError` serialises via `Display`, wrapped variants are `#[error(transparent)]`, so the frontend gets the same text.
+- Intended behaviour changes: only Step 4, plus import of a connection now writes the file once instead of twice (on a failed write the in-memory profile keeps its favourites).
+- Verified: `cargo check`, `cargo clippy --all-targets` (zero warnings, 2 pre-existing ones fixed), `cargo test` 64 pass (59 baseline + 3 refactor + 2 store tests). Monitor real-sample-pair tests unchanged.
+- Not done on purpose: shared remote tree walker, splitting `pty::open`'s reconnect loop, merging the `users:((` parsers. The plain-SFTP `sftp_delete` still has no filesystem-root guard (only the sudo retry does).
+- **Not verified live**: no run against a real host. Still to try in `npm run tauri dev`: connect + reconnect, SFTP upload/delete/chmod/chown incl. sudo fallback, edit-in-local-editor sync, monitor with elevation on, kill, ports, memory modules, update status/run, connection import/export.
+- No spec written: refactor and bug fixes, no documented behaviour changed (and `specs/` does not exist yet).

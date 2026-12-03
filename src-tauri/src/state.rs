@@ -107,4 +107,15 @@ impl AppState {
         self.sftp.lock().unwrap().remove(session_id);
         self.monitor.lock().unwrap().remove(session_id);
     }
+
+    /// Removes every trace of a session that is gone for good (closed, or its
+    /// reconnect gave up): the session itself, its caches, and the files opened from
+    /// it for local editing — which could otherwise never sync again. Returns the
+    /// handle, if it was still registered, so the caller can stop its task.
+    pub fn forget_session(&self, session_id: &str) -> Option<SessionHandle> {
+        let session = self.sessions.lock().unwrap().remove(session_id);
+        self.drop_session_caches(session_id);
+        self.watched_files.lock().unwrap().retain(|_, watched| watched.session_id != session_id);
+        session
+    }
 }
