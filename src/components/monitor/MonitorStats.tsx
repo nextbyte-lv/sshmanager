@@ -4,16 +4,11 @@ import { MemoryModulesDialog } from "@/components/monitor/MemoryModulesDialog";
 import { Sparkline } from "@/components/monitor/Sparkline";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
-import { describeModules, formatBytes, formatDuration, formatPercent, formatRate } from "@/lib/monitor";
+import type { StatHistory } from "@/hooks/useHostSample";
+import { formatBytes, formatDuration, formatPercent, formatRate } from "@/lib/format";
+import { describeModules } from "@/lib/monitor";
 import { cn } from "@/lib/utils";
 import type { MemoryInventory, Snapshot } from "@/types/monitor";
-
-export interface StatHistory {
-    cpu: number[];
-    memory: number[];
-    rx: number[];
-    tx: number[];
-}
 
 interface MonitorStatsProps {
     snapshot: Snapshot;

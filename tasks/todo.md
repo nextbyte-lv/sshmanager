@@ -748,3 +748,34 @@ Non-apt hosts get no indicator at all rather than a misleading one.
   (39 pending, 4 security). `cargo test` (54 pass), `cargo check`,
   `tsc --noEmit` and `npm run build` are all clean. **Not yet verified live**
   against a real server in the running app.
+
+# UI component refactor
+
+Plan: restructure `src/components/` without changing behaviour, except for the
+three intended changes listed under Review. Agreed scope: all of the items below,
+`window.prompt`/`window.confirm` replaced with in-app dialogs, and two unrelated
+bugs fixed in a separate commit.
+
+- [x] Feature folders: `common/`, `connections/`, `workspace/`, `sftp/`, `monitor/` (with `git mv`)
+- [x] `lib/format.ts`: shared formatters from `lib/monitor.ts`, `SftpPanel` and `UpdatesIndicator`. Output unchanged; `formatSize` and `formatBytes` stay separate because they print differently
+- [x] `common/ActionDialog`: the Cancel + primary + busy lock + error shell. `ConfirmDialog`, `PermissionsDialog` and `ExportConnectionsDialog` are built on it
+- [x] `common/PromptDialog` replaces `window.prompt` (new folder, rename, favorite name), with name validation
+- [x] `App.tsx`: `window.confirm` for deleting a connection → `ConfirmDialog`
+- [x] `common/CheckboxField`, `ErrorBanner`, `ResizeHandle`; `ui/field` (shadcn) for label + control pairs
+- [x] `SftpPanel` split (1091 → 359 lines): `lib/sftp.ts` (path helpers + pure upload progress), `useSftpUpload`, `useDirSizes`, `useOwnerNames`, `SftpToolbar`, `PathBreadcrumbs`, `UploadProgressBar`, `SftpEntryRow`
+- [x] `PermissionsDialog`: `ModeControls` (grid, special bits, presets) and `AccountSelect` split out
+- [x] `MonitorPanel` split: `useHostSample` (poll loop + history), `useFlashPids`, `MonitorToolbar`
+- [x] `ConnectionEditorDialog`: `ColorSwatchPicker`, `Field`, `setField` helper
+- [x] README / CLAUDE.md paths updated
+- [ ] Separate commit: `App.updateTab`/`closeTab` stale `tabs` closure; uncaught file-picker rejections in import and key browse
+
+## Review
+
+- Intended behaviour changes:
+  - The SFTP name prompts are in-app dialogs. They refuse an empty name, `.` and `..`; a `/` is still allowed, so a rename can move the entry as before. A server refusal is shown in the dialog, which stays open; before, it went to the panel banner.
+  - Deleting a connection uses `ConfirmDialog`.
+  - Any `ActionDialog` whose action rejects stays open and shows the error. `ConfirmDialog` used to close regardless, but no current caller rejects except the new connection delete.
+  - Cancelling the export dialog's save picker leaves the export dialog open. That is unchanged.
+- The upload speed sample moved from a ref (written inside a `setState` updater) into `UploadProgress.sample`, so `applyUploadEvent` is pure. Checked against the old inline algorithm over 2000 random event streams with a scratch script; the outputs are identical.
+- Verified: `tsc --noEmit` and `npm run build` are clean. An independent review of the diff, focused on regressions, was run.
+- **Not verified live**: there is no frontend test suite. Still to try in `npm run tauri dev`: SFTP upload / rename / new folder / delete / permissions / favorites, the monitor tabs and kill, connection edit / export / delete.

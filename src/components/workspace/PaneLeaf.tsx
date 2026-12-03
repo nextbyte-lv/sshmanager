@@ -2,12 +2,12 @@ import { useRef, useState } from "react";
 import { MosaicWindow, type MosaicPath, type MosaicDirection } from "react-mosaic-component";
 import { ChevronsDown, ChevronsRight } from "lucide-react";
 
-import { MonitorPanel } from "@/components/MonitorPanel";
-import { PaneToolbar } from "@/components/PaneToolbar";
-import { SftpPanel } from "@/components/SftpPanel";
-import { TerminalPane } from "@/components/TerminalPane";
-import { UpdatesIndicator } from "@/components/UpdatesIndicator";
-import { Button } from "@/components/ui/button";
+import { ResizeHandle } from "@/components/common/ResizeHandle";
+import { MonitorPanel } from "@/components/monitor/MonitorPanel";
+import { PaneToolbar } from "@/components/workspace/PaneToolbar";
+import { SftpPanel } from "@/components/sftp/SftpPanel";
+import { TerminalPane } from "@/components/workspace/TerminalPane";
+import { UpdatesIndicator } from "@/components/workspace/UpdatesIndicator";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { updatesRun } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
@@ -95,20 +95,11 @@ export function PaneLeaf({ path, connection, connections, onSplit, onClose, onCo
           {monitor.open && sessionId && (
             <>
               {!monitorMaximized && (
-                <div
-                  className="group relative h-1 shrink-0 cursor-row-resize bg-border hover:bg-accent"
+                <ResizeHandle
+                  orientation="horizontal"
                   onMouseDown={monitor.handleMouseDown}
-                >
-                  <Button
-                    size="icon-xs"
-                    variant="secondary"
-                    title="Hide host monitor"
-                    className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100"
-                    onClick={() => monitor.setOpen(false)}
-                  >
-                    <ChevronsDown />
-                  </Button>
-                </div>
+                  hide={{ title: "Hide host monitor", icon: <ChevronsDown />, onHide: () => monitor.setOpen(false) }}
+                />
               )}
               <MonitorPanel
                 sessionId={sessionId}
@@ -126,20 +117,11 @@ export function PaneLeaf({ path, connection, connections, onSplit, onClose, onCo
 
         {sftp.open && sessionId && (
           <>
-            <div
-              className="group relative w-1 shrink-0 cursor-col-resize bg-border hover:bg-accent"
+            <ResizeHandle
+              orientation="vertical"
               onMouseDown={sftp.handleMouseDown}
-            >
-              <Button
-                size="icon-xs"
-                variant="secondary"
-                title="Hide SFTP browser"
-                className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100"
-                onClick={() => sftp.setOpen(false)}
-              >
-                <ChevronsRight />
-              </Button>
-            </div>
+              hide={{ title: "Hide SFTP browser", icon: <ChevronsRight />, onHide: () => sftp.setOpen(false) }}
+            />
             <SftpPanel
               sessionId={sessionId}
               width={sftp.size}

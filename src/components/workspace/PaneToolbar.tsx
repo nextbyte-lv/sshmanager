@@ -4,7 +4,7 @@ import { Activity, Columns2, FolderOpen, Rows2, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { ConnectionPickerMenu } from "@/components/ConnectionPickerMenu";
+import { ConnectionPickerMenu } from "@/components/connections/ConnectionPickerMenu";
 import type { ConnectionProfile } from "@/types/connection";
 
 interface PaneToolbarProps {

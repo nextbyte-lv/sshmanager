@@ -1,7 +1,7 @@
 import { Globe } from "lucide-react";
 
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { formatRate } from "@/lib/monitor";
+import { formatRate } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { Connection } from "@/types/monitor";
 

@@ -13,7 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { ExportConnectionsDialog } from "@/components/ExportConnectionsDialog";
+import { ExportConnectionsDialog } from "@/components/connections/ExportConnectionsDialog";
 import { importConnections } from "@/lib/tauri";
 import type { ConnectionProfile } from "@/types/connection";
 

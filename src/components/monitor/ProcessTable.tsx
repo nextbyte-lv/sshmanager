@@ -9,14 +9,8 @@ import {
     DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import {
-    formatAge,
-    formatBytes,
-    formatPercent,
-    formatRate,
-    type SortColumn,
-    type SortDirection,
-} from "@/lib/monitor";
+import { formatBytes, formatPercent, formatRate } from "@/lib/format";
+import { formatAge, type SortColumn, type SortDirection } from "@/lib/monitor";
 import { cn } from "@/lib/utils";
 import type { KillSignal, Process } from "@/types/monitor";
 

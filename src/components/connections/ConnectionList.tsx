@@ -5,6 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { cn } from "@/lib/utils";
 import type { ConnectionProfile } from "@/types/connection";
 
 interface ConnectionListProps {
@@ -92,9 +93,10 @@ export function ConnectionList({
                 {items.map((connection) => (
                   <div
                     key={`${tag}-${connection.id}`}
-                    className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 hover:bg-muted ${
-                      activeId === connection.id ? "bg-muted" : ""
-                    }`}
+                    className={cn(
+                      "group flex items-center gap-1 rounded-lg px-2 py-1.5 hover:bg-muted",
+                      activeId === connection.id && "bg-muted",
+                    )}
                   >
                     <button
                       type="button"

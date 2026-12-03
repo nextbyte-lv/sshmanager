@@ -2,7 +2,8 @@ import { Mosaic, type MosaicPath, type MosaicDirection, type MosaicNode } from "
 import { X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { PaneLeaf } from "@/components/PaneLeaf";
+import { PaneLeaf } from "@/components/workspace/PaneLeaf";
+import { cn } from "@/lib/utils";
 import { removePane, splitPane } from "@/lib/workspace";
 import type { ConnectionProfile } from "@/types/connection";
 import type { Tab } from "@/types/workspace";
@@ -33,9 +34,10 @@ export function Workspace({
           {tabs.map((tab) => (
             <div
               key={tab.id}
-              className={`group flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-sm ${
-                tab.id === activeTabId ? "bg-muted" : "hover:bg-muted/50"
-              }`}
+              className={cn(
+                "group flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-sm",
+                tab.id === activeTabId ? "bg-muted" : "hover:bg-muted/50",
+              )}
               onClick={() => onActivateTab(tab.id)}
             >
               <span className="max-w-40 truncate">{tab.title}</span>

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Package, PackageCheck, PackageX, Power, RefreshCw, TerminalSquare } from "lucide-react";
 
-import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -12,7 +12,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { formatAge, formatDuration } from "@/lib/monitor";
+import { formatDateTime, formatDuration } from "@/lib/format";
+import { formatAge } from "@/lib/monitor";
 import { updatesStatus } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 import type { HostAction, UpdateStatus } from "@/types/updates";
@@ -317,18 +318,6 @@ function summary(status: UpdateStatus): string {
   ];
   if (status.reboot_required) parts.push("reboot required");
   return parts.join(" · ");
-}
-
-/**
- * `dd.mm.yyyy hh:mm`, 24-hour, in this PC's time zone. Built by hand rather than
- * with `toLocaleString("lv-LV")`, whose exact output (trailing dot, separators)
- * varies between WebView2 versions.
- */
-function formatDateTime(epochSeconds: number | null): string {
-  if (epochSeconds === null || !epochSeconds) return "unknown";
-  const d = new Date(epochSeconds * 1000);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function since(ms: number): string {

@@ -405,6 +405,15 @@ code against them. Recovery here was `git checkout -- package.json
 package-lock.json` plus removing that one package from `node_modules`; a full
 `npm ci` is the answer if more than one package landed.
 
+**It happened again with `shadcn add field`** (December 2026, `"cn": "^0.5.2"` this time),
+and worse: `field` lists `label` and `separator` as registry dependencies, so the
+CLI stopped at an interactive "label.tsx already exists — overwrite?" prompt and
+never wrote `field.tsx` at all, after it had already changed the manifest. So
+don't use `add` for a component whose dependencies are already here. Use
+`./node_modules/.bin/shadcn view <name>`, which prints the registry JSON and
+touches nothing, and write `files[].content` yourself with the imports rewritten:
+`"cn"` → `@/lib/utils`, `@/registry/base-nova/ui/*` → `@/components/ui/*`.
+
 ## shadcn's `Table` brings its own scroll container, which breaks a sticky header
 
 `Table` renders `<div data-slot="table-container" class="relative w-full

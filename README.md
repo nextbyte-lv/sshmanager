@@ -81,7 +81,15 @@ entirely on Windows' own account-bound credential store.
 ## Project layout
 
 - `src/` — React/TypeScript frontend
-  - `components/` — `ConnectionList`, `ConnectionEditorDialog`, `Workspace` (tab bar + per-tab pane grid), `PaneLeaf` (terminal + toggleable SFTP panel + toolbar), `TerminalPane`, `SftpPanel`
+  - `components/` — grouped by feature:
+    - `ui/` — shadcn/ui primitives (generated; add with the local `shadcn` binary)
+    - `common/` — app-level building blocks: `ActionDialog` (and `ConfirmDialog` / `PromptDialog` on top of it), `CheckboxField`, `ErrorBanner`, `ResizeHandle`
+    - `connections/` — `ConnectionList`, `ConnectionEditorDialog`, import/export dialogs, the split-pane connection picker
+    - `workspace/` — `Workspace` (tab bar + per-tab pane grid), `PaneLeaf` (terminal + toggleable SFTP and monitor panels + toolbar), `TerminalPane`, `UpdatesIndicator`
+    - `sftp/` — `SftpPanel` and its toolbar, breadcrumbs, entry rows, upload bar and `PermissionsDialog`
+    - `monitor/` — `MonitorPanel` and its toolbar, stats strip and tables
+  - `hooks/` — stateful logic pulled out of the panels (`useSftpUpload`, `useDirSizes`, `useOwnerNames`, `useHostSample`, `useFlashPids`, `useResizablePanel`)
+  - `lib/format.ts` — display formatters shared across panels; `lib/sftp.ts` — remote path helpers and upload progress bookkeeping
   - `lib/workspace.ts` — pure tab/pane tree helpers (create/split/remove) for the `react-mosaic-component` layout
   - `lib/tauri.ts` — typed wrappers around every Tauri command
   - `types/` — shared frontend types mirroring the Rust DTOs

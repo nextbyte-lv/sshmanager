@@ -6,7 +6,7 @@ import {
     DialogTitle,
 } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { formatBytes } from "@/lib/monitor";
+import { formatBytes } from "@/lib/format";
 import type { MemoryInventory, MemoryModule } from "@/types/monitor";
 
 interface MemoryModulesDialogProps {

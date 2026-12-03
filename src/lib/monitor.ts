@@ -1,39 +1,9 @@
-// Pure helpers for the host monitor panel: formatting, sorting, and the rule that
+// Pure helpers for the host monitor panel: sorting, filtering, and the rule that
 // decides which rows flash on a refresh. Kept out of the components so the flash
 // rule in particular lives in one readable place instead of inside a render.
 
+import { formatBytes, formatDuration } from "@/lib/format";
 import type { MemoryInventory, Process } from "@/types/monitor";
-
-const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
-
-export function formatBytes(bytes: number, fractionDigits = 1): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), BYTE_UNITS.length - 1);
-  const value = bytes / 1024 ** exponent;
-  // Whole bytes never want a decimal point, and neither does a three-digit value.
-  const digits = exponent === 0 ? 0 : value >= 100 ? 0 : fractionDigits;
-  return `${value.toFixed(digits)} ${BYTE_UNITS[exponent]}`;
-}
-
-export function formatRate(bytesPerSecond: number): string {
-  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond < 1) return "—";
-  return `${formatBytes(bytesPerSecond)}/s`;
-}
-
-export function formatPercent(value: number | null, fractionDigits = 1): string {
-  if (value === null || !Number.isFinite(value)) return "—";
-  return `${value.toFixed(fractionDigits)}%`;
-}
-
-export function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return "—";
-  const days = Math.floor(seconds / 86400);
-  const hours = Math.floor((seconds % 86400) / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  return `${minutes}m`;
-}
 
 /**
  * How long ago a process started, measured against the sample's own *remote*

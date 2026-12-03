@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { PanelLeftOpen } from "lucide-react";
 
-import { ConnectionEditorDialog } from "@/components/ConnectionEditorDialog";
-import { ConnectionList } from "@/components/ConnectionList";
-import { ConnectionsSettingsDialog } from "@/components/ConnectionsSettingsDialog";
-import { Workspace } from "@/components/Workspace";
+import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { ResizeHandle } from "@/components/common/ResizeHandle";
+import { ConnectionEditorDialog } from "@/components/connections/ConnectionEditorDialog";
+import { ConnectionList } from "@/components/connections/ConnectionList";
+import { ConnectionsSettingsDialog } from "@/components/connections/ConnectionsSettingsDialog";
+import { Workspace } from "@/components/workspace/Workspace";
 import { Button } from "@/components/ui/button";
 import { Toaster } from "@/components/ui/sonner";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
@@ -20,6 +22,7 @@ function App() {
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingConnection, setEditingConnection] = useState<ConnectionProfile | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<ConnectionProfile | null>(null);
   const sidebar = useResizablePanel({
     defaultSize: 288,
     minSize: 200,
@@ -51,11 +54,9 @@ function App() {
     await refresh();
   }
 
-  async function handleDelete(profile: ConnectionProfile) {
-    if (!window.confirm(`Delete "${profile.name}"? This also removes its saved credential.`)) {
-      return;
-    }
-    await deleteConnection(profile.id);
+  async function deletePendingConnection() {
+    if (!pendingDelete) return;
+    await deleteConnection(pendingDelete.id);
     await refresh();
   }
 
@@ -111,14 +112,11 @@ function App() {
             onConnect={openNewTab}
             onEdit={handleEdit}
             onDuplicate={handleDuplicate}
-            onDelete={handleDelete}
+            onDelete={setPendingDelete}
             onAdd={handleAdd}
             onOpenSettings={() => setSettingsOpen(true)}
           />
-          <div
-            className="w-1 shrink-0 cursor-col-resize bg-border hover:bg-accent"
-            onMouseDown={sidebar.handleMouseDown}
-          />
+          <ResizeHandle orientation="vertical" onMouseDown={sidebar.handleMouseDown} />
         </>
       ) : (
         <div className="flex w-6 shrink-0 flex-col items-center border-r border-border bg-card pt-2">
@@ -155,6 +153,19 @@ function App() {
         onOpenChange={setSettingsOpen}
         connections={connections}
         onImported={refresh}
+      />
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDelete(null);
+        }}
+        title={`Delete "${pendingDelete?.name ?? ""}"?`}
+        description="This also removes its saved credential."
+        confirmLabel="Delete"
+        pendingLabel="Deleting…"
+        destructive
+        onConfirm={deletePendingConnection}
       />
 
       <Toaster position="bottom-right" />
