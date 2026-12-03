@@ -2,13 +2,12 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tauri::State;
-use uuid::Uuid;
 
 use crate::ssh::pty::{SessionCommand, SudoAutofill};
 use crate::ssh::updates::{self, UpdateStatus};
 use crate::state::AppState;
 
-use super::sftp::{session_ssh, sudo_password};
+use super::remote::sudo_credentials;
 
 // `exec::run` has no deadline of its own (see tasks/lessons.md). `apt list` reads
 // every package list and can take several seconds on a slow VPS, so this is more
@@ -45,7 +44,7 @@ impl HostAction {
 /// package lists itself — pending counts are as of the host's last `apt update`.
 #[tauri::command]
 pub async fn updates_status(state: State<'_, AppState>, session_id: String) -> Result<UpdateStatus, String> {
-    let (ssh, _) = session_ssh(&state, &session_id)?;
+    let (ssh, _) = state.session_ssh(&session_id)?;
     tokio::time::timeout(STATUS_TIMEOUT, updates::collect(&ssh))
         .await
         .map_err(|_| "the host did not answer the update check in time".to_string())?
@@ -66,26 +65,20 @@ pub fn updates_run(
     as_root: bool,
     action: HostAction,
 ) -> Result<(), String> {
-    let (_, connection_id) = session_ssh(&state, &session_id)?;
+    let (_, connection_id) = state.session_ssh(&session_id)?;
 
     let command = if as_root {
         SessionCommand::Write(format!("{}\r", action.command()).into_bytes())
     } else {
         let line = format!("sudo -p '{PROMPT_PREFIX}%u: ' {}\r", action.command()).into_bytes();
-        let username = Uuid::parse_str(&connection_id)
-            .ok()
-            .and_then(|id| state.connections.lock().unwrap().get(&id))
-            .map(|profile| profile.username);
-        match (username, sudo_password(&state, &connection_id)) {
-            (Some(username), Some(password)) => SessionCommand::WriteWithSudo {
+        match sudo_credentials(&state, &connection_id) {
+            Some((username, password)) => SessionCommand::WriteWithSudo {
                 line,
                 autofill: SudoAutofill::new(format!("{PROMPT_PREFIX}{username}: "), password),
             },
-            _ => SessionCommand::Write(line),
+            None => SessionCommand::Write(line),
         }
     };
 
-    let sessions = state.sessions.lock().unwrap();
-    let session = sessions.get(&session_id).ok_or_else(|| "session not found".to_string())?;
-    session.cmd_tx.send(command).map_err(|_| "session already closed".to_string())
+    state.send(&session_id, command)
 }

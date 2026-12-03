@@ -10,11 +10,10 @@
 // are pure functions with tests rather than something eyeballed in the UI.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::client::Client;
+use super::client::SshHandle;
 use super::{exec, SshError};
 
 const COLLECT_SCRIPT: &str = include_str!("monitor.sh");
@@ -344,7 +343,7 @@ pub struct Snapshot {
 
 // ---------------------------------------------------------------- collection
 
-pub async fn collect(ssh: &Arc<russh::client::Handle<Client>>) -> Result<RawSample, SshError> {
+pub async fn collect(ssh: &SshHandle) -> Result<RawSample, SshError> {
     // The script goes on stdin to a bare `sh`, never as `sh -c '<script>'`: the
     // login shell may be fish or csh, both of which reinterpret characters inside
     // single quotes that the awk program depends on. See monitor.sh's header.
@@ -361,7 +360,7 @@ pub async fn collect(ssh: &Arc<russh::client::Handle<Client>>) -> Result<RawSamp
     // host. The `@@end` sentinel is the real completeness check -- its absence
     // means the channel died, or a ForceCommand/nologin shell ran something else
     // entirely. Same reasoning as `sftp_dir_sizes` keying on stdout, not status.
-    parse(&output.stdout).map_err(SshError::Monitor)
+    parse(&output.stdout).map_err(SshError::Collector)
 }
 
 fn parse(stdout: &str) -> Result<RawSample, String> {

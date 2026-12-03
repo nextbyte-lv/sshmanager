@@ -6,12 +6,12 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
-use crate::secrets::{self, SecretKind};
-use crate::ssh::client::Client;
+use crate::ssh::client::SshHandle;
 use crate::ssh::sftp::{self, Account, DirSize, FileSyncEvent, LocalScan, OwnerNames, SftpEntry, UploadEvent};
 use crate::ssh::{self};
 use crate::state::{AppState, FileStamp, WatchedFile};
-use crate::storage::AuthType;
+
+use super::remote::{last_error_line, run_with_sudo, shell_quote};
 
 async fn get_sftp(state: &AppState, session_id: &str) -> Result<Arc<SftpSession>, String> {
     if let Some(existing) = state.sftp.lock().unwrap().get(session_id) {
@@ -62,7 +62,7 @@ pub async fn sftp_dir_sizes(
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let (ssh, _) = session_ssh(&state, &session_id)?;
+    let (ssh, _) = state.session_ssh(&session_id)?;
 
     // GNU `du -b` counts apparent bytes, which is the same thing the panel shows
     // for files. BSD, macOS and older busybox `du` reject `-b`, so those fall back
@@ -212,14 +212,14 @@ pub async fn sftp_set_mode(
 // panel showing numbers.
 #[tauri::command]
 pub async fn sftp_owner_names(state: State<'_, AppState>, session_id: String) -> Result<OwnerNames, String> {
-    let (ssh, _) = session_ssh(&state, &session_id)?;
+    let (ssh, _) = state.session_ssh(&session_id)?;
     Ok(OwnerNames { users: account_db(&ssh, "passwd").await, groups: account_db(&ssh, "group").await })
 }
 
 // `getent` sees every account NSS does — LDAP and sssd users included — but
 // macOS, BSD and minimal containers don't have it, and there the flat file is
 // the whole story anyway.
-async fn account_db(ssh: &Arc<russh::client::Handle<Client>>, db: &str) -> Vec<Account> {
+async fn account_db(ssh: &SshHandle, db: &str) -> Vec<Account> {
     for command in [format!("getent {db}"), format!("cat /etc/{db}")] {
         if let Ok(output) = ssh::exec::run(ssh, &command, None).await {
             let accounts = parse_accounts(&output.stdout);
@@ -399,12 +399,6 @@ async fn sync_watched_file(
     }
 }
 
-// Quotes a value for POSIX sh: inside single quotes everything is literal, and an
-// embedded quote is closed, escaped and reopened.
-pub(crate) fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r"'\''"))
-}
-
 // `chmod [-R] MODE -- PATH`: the mode is a positional argument, so `--` goes after
 // it and only guards the path. Four octal digits keep the special bits, and a
 // leading zero leaves no doubt the value is octal.
@@ -505,29 +499,11 @@ fn names_path(stderr: &str, path: &str) -> bool {
     stderr.lines().any(|line| line.contains(&exact) || line.contains(&under))
 }
 
-// The last non-empty stderr line. Both a refusal from `sudo` and a shell's reason
-// for never running a command at all (`du: not found`) end up there, and later
-// lines are the specific ones — earlier output is usually context leading up to it.
-pub(crate) fn last_error_line(stderr: &str) -> Option<&str> {
-    stderr.lines().map(str::trim).rfind(|line| !line.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        chmod_args, chown_args, cp_args, du_command, mkdir_args, names_path, parse_accounts, parse_du, shell_quote,
+        chmod_args, chown_args, cp_args, du_command, mkdir_args, names_path, parse_accounts, parse_du,
     };
-
-    // The remote path comes from the server's own directory listing, so it can hold
-    // anything a filename may hold — it must never be able to end the quoted string
-    // and start a new command.
-    #[test]
-    fn quotes_paths_hostile_to_a_shell() {
-        assert_eq!(shell_quote("/usr/local/bin/x.sh"), "'/usr/local/bin/x.sh'");
-        assert_eq!(shell_quote("/srv/my scripts/x.sh"), "'/srv/my scripts/x.sh'");
-        assert_eq!(shell_quote("/tmp/$(id).sh"), "'/tmp/$(id).sh'");
-        assert_eq!(shell_quote("/tmp/a'; rm -rf /; '.sh"), r"'/tmp/a'\''; rm -rf /; '\''.sh'");
-    }
 
     // The mode reaches the shell as text, where `644` vs `0644` vs a dropped
     // special bit are three different outcomes on the file.
@@ -612,59 +588,6 @@ mod tests {
     }
 }
 
-// The connection's saved SSH password, to be reused for sudo. Key-based
-// connections only have a key passphrase stored, which is not a login password
-// and must never be handed to sudo — those get password-less sudo or nothing.
-pub(crate) fn sudo_password(state: &AppState, connection_id: &str) -> Option<String> {
-    let uuid = Uuid::parse_str(connection_id).ok()?;
-    let profile = state.connections.lock().unwrap().get(&uuid)?;
-    if !matches!(profile.auth_type, AuthType::Password) {
-        return None;
-    }
-    secrets::get_secret(connection_id, &profile.username, SecretKind::Password).ok().flatten()
-}
-
-pub(crate) fn session_ssh(state: &AppState, session_id: &str) -> Result<(Arc<russh::client::Handle<Client>>, String), String> {
-    let sessions = state.sessions.lock().unwrap();
-    let session = sessions.get(session_id).ok_or_else(|| "session not found".to_string())?;
-    Ok((session.ssh.clone(), session.connection_id.clone()))
-}
-
-// Runs one already-quoted command line under sudo and hands back what it printed,
-// leaving the caller to judge the exit status — some commands (`ss` on a host where
-// it cannot name every process) exit nonzero and still produce the output wanted.
-// `args` must have every interpolated path passed through `shell_quote`.
-pub(crate) async fn run_with_sudo_output(
-    state: &AppState,
-    session_id: &str,
-    args: &str,
-) -> Result<ssh::exec::ExecOutput, String> {
-    let (ssh, connection_id) = session_ssh(state, session_id)?;
-    let password = sudo_password(state, &connection_id);
-
-    // `-S` takes the password from stdin, `-p ''` drops the prompt text; with no
-    // password to offer, `-n` fails fast instead of hanging on a hidden prompt.
-    //
-    // Deliberately free of shell operators: `exec` runs this through the account's
-    // *login* shell, and `; rc=$?; exit $rc` is a syntax error under fish or csh.
-    // Quoted words alone behave identically everywhere.
-    let command = format!("sudo {} {}", if password.is_some() { "-S -p ''" } else { "-n" }, args);
-
-    // sudo -S reads a *line*: without the terminator it sits waiting and then
-    // reports that no password was provided.
-    let stdin = password.map(|password| format!("{password}\n"));
-    ssh::exec::run(&ssh, &command, stdin.as_deref()).await.map_err(|e| e.to_string())
-}
-
-/// The same, for the callers that only care whether it worked.
-pub(crate) async fn run_with_sudo(state: &AppState, session_id: &str, args: &str) -> Result<(), String> {
-    let output = run_with_sudo_output(state, session_id, args).await?;
-    if output.status != 0 {
-        return Err(last_error_line(&output.stderr).unwrap_or("sudo refused the operation").to_string());
-    }
-    Ok(())
-}
-
 // SFTP has no notion of privilege escalation — the subsystem runs as the login
 // user, so a root-owned file simply cannot be opened for writing. Write it by
 // staging the content somewhere the login user *can* write and copying it into
@@ -688,7 +611,7 @@ async fn elevated_write(
 
     // The staging file belongs to the login user, so clearing it needs no privileges
     // and must happen whether or not the copy went through.
-    if let Ok((ssh, _)) = session_ssh(state, session_id) {
+    if let Ok((ssh, _)) = state.session_ssh(session_id) {
         let _ = ssh::exec::run(&ssh, &format!("rm -f -- {}", shell_quote(&staged)), None).await;
     }
 
@@ -751,7 +674,7 @@ async fn elevated_put(
 
     // The staging file belongs to the login user, so clearing it needs no
     // privileges and must happen whether or not the copy went through.
-    if let Ok((ssh, _)) = session_ssh(state, session_id) {
+    if let Ok((ssh, _)) = state.session_ssh(session_id) {
         let _ = ssh::exec::run(&ssh, &format!("rm -f -- {}", shell_quote(&staged)), None).await;
     }
 

@@ -15,11 +15,10 @@
 //! therefore means bounds-checking against *this* structure's `length` and not
 //! against the layout of the newest spec.
 
-use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::client::Client;
+use super::client::SshHandle;
 use super::monitor::split_sections;
 use super::{exec, SshError};
 
@@ -88,10 +87,10 @@ impl RawModules {
     }
 }
 
-pub async fn collect(ssh: &Arc<russh::client::Handle<Client>>) -> Result<RawModules, SshError> {
+pub async fn collect(ssh: &SshHandle) -> Result<RawModules, SshError> {
     let script = COLLECT_SCRIPT.replace("\r\n", "\n");
     let output = exec::run(ssh, "sh", Some(&script)).await?;
-    parse(&output.stdout).map_err(SshError::Monitor)
+    parse(&output.stdout).map_err(SshError::Collector)
 }
 
 pub fn parse(stdout: &str) -> Result<RawModules, String> {

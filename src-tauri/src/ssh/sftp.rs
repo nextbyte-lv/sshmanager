@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use russh_sftp::client::fs::Metadata;
@@ -7,7 +6,7 @@ use russh_sftp::client::SftpSession;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{client::Client, SshError};
+use super::{client::SshHandle, SshError};
 
 const UPLOAD_CHUNK_SIZE: usize = 256 * 1024;
 
@@ -88,7 +87,7 @@ pub enum FileSyncEvent {
     Error { message: String },
 }
 
-pub async fn open_sftp(ssh: &Arc<russh::client::Handle<Client>>) -> Result<SftpSession, SshError> {
+pub async fn open_sftp(ssh: &SshHandle) -> Result<SftpSession, SshError> {
     let channel = ssh.channel_open_session().await.map_err(SshError::Channel)?;
     channel.request_subsystem(true, "sftp").await.map_err(SshError::Channel)?;
     SftpSession::new(channel.into_stream()).await.map_err(SshError::Sftp)

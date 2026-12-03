@@ -779,3 +779,45 @@ bugs fixed in a separate commit.
 - The upload speed sample moved from a ref (written inside a `setState` updater) into `UploadProgress.sample`, so `applyUploadEvent` is pure. Checked against the old inline algorithm over 2000 random event streams with a scratch script; the outputs are identical.
 - Verified: `tsc --noEmit` and `npm run build` are clean. An independent review of the diff, focused on regressions, was run.
 - **Not verified live**: there is no frontend test suite. Still to try in `npm run tauri dev`: SFTP upload / rename / new folder / delete / permissions / favorites, the monitor tabs and kill, connection edit / export / delete.
+
+# Rust backend refactor (behaviour-preserving)
+
+Three read-only reviews (core/session, SFTP, monitor/updates/dimms) merged into one plan.
+Baseline before starting: `cargo check` clean, 59 tests pass.
+
+## Step 1: shared foundation (sequential; everything else builds on it)
+- [ ] `ssh::client::SshHandle` type alias (long `Arc<Handle<Client>>` form is spelled 12x) + `client::disconnect(&h)` (3 identical calls)
+- [ ] `AppState` helpers in `state.rs`: `ssh(sid)`, `send(sid, cmd)`, `drop_session_caches(sid)` (sftp + monitor, the trap CLAUDE.md warns about, now written 3x)
+- [ ] New `commands/remote.rs`: move `session_ssh`, `sudo_password` (+ new `sudo_credentials`), `run_with_sudo(_output)`, `shell_quote`, `last_error_line` out of `commands/sftp.rs`; `parse_id` once in `commands/mod.rs`
+- [ ] Rename `SshError::Monitor` → `SshError::Collector` (same `{0}` display)
+
+## Step 2: per-area (parallel, disjoint files)
+**Core** (`commands/session.rs`, `connections.rs`, `storage/`, `secrets/`)
+- [ ] `AuthType::secret_kind()`, `secrets::profile_secret(p)` / `set_profile_secret(p, s)` (6 hand-built lookups)
+- [ ] `ConnectionProfile::new(id, input)` / `apply(input)` / `From<&ConnectionProfile> for ConnectionInput` (4 copies)
+- [ ] `ConnectionsStore::update(id, f)` (4x find-mutate-persist-clone)
+
+**SFTP** (`ssh/sftp.rs`, `commands/sftp.rs`)
+- [ ] `sudo_put_via_staging`: the stage + `sudo cp` + `rm` sequence written twice (drifted; see behaviour note)
+- [ ] `or_sudo` / `sudo_or_explain` (4x try-SFTP-then-sudo, 3x elevated_* bodies); `refuse_fs_root` (3x)
+- [ ] `upload_path` (~100 lines): `Tally` + `ensure_remote_dir`
+- [ ] Split: `commands/sftp/{mod,edit,elevate}.rs`; exec-based du/accounts parsing → `ssh/hostinfo.rs`
+
+**Monitor** (`ssh/monitor.rs`, `dimms.rs`, `updates.rs`, `commands/monitor.rs`, `commands/updates.rs`)
+- [ ] `ssh/collector.rs`: `run_script` (CRLF + stdin to bare `sh`), `split_sections`, `Sections::get/opt`, `complete() -> Result<_, Incomplete>` (pipeline copied 3x)
+- [ ] `escalate_fragment` in `commands/monitor.rs` (sudo-fragment-then-merge written 2x)
+- [ ] Split `monitor.rs` (1789 lines) → `ssh/monitor/{mod,raw,snapshot,ports}.rs`; diff helpers `rate`, `percent`, `mem_bytes`
+- [ ] Test `assert_login_shell_safe` for `monitor::PRIVILEGED_COMMAND` and `HostAction::command()`
+- [ ] Clippy `is_some_and` at `updates.rs:186`; fix wrong comment `dimms.rs:369`
+
+## Step 3: verification
+- [ ] `cargo check`, `cargo clippy --all-targets`, `cargo test` (same 59+ pass)
+- [ ] Independent diff review for behaviour drift (error strings byte-identical)
+- [ ] Update CLAUDE.md / lessons.md paths that move (`ssh/monitor.rs`, `commands/sftp.rs` sudo_password)
+- [ ] Live check in `npm run tauri dev` (user): connect/reconnect, SFTP elevated ops, monitor elevated, updates
+
+## Deliberately NOT doing
+- `walk_remote` shared tree walk: changes delete semantics (walk-then-delete vs delete-while-walking)
+- Splitting `pty::open`'s reconnect task: medium risk, no tests, labelled-break semantics are subtle
+- Merging the `users:((` parsers in `parse_sockets`/`parse_ss`: different field shapes
+- Swapping `std::Mutex` maps for tokio ones / merging AppState maps

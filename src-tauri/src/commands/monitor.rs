@@ -4,13 +4,13 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tauri::State;
 
-use crate::ssh::client::Client;
+use crate::ssh::client::SshHandle;
 use crate::ssh::dimms::{self, MemoryInventory};
 use crate::ssh::monitor::{self, ListeningSocket, RawSample, Snapshot};
 use crate::ssh::{self};
 use crate::state::{AppState, MonitorState};
 
-use super::sftp::{last_error_line, run_with_sudo, run_with_sudo_output, session_ssh, shell_quote};
+use super::remote::{last_error_line, run_with_sudo, run_with_sudo_output, shell_quote};
 
 // `exec::run` waits on the channel until it ends, with no deadline of its own, so
 // a `df` blocked on a dead NFS mount would leave the poll pending forever and the
@@ -33,7 +33,7 @@ const PRIME_GAP: Duration = Duration::from_millis(300);
 
 // Every collection goes through here, so the timeout cannot be forgotten on one of
 // the paths.
-async fn collect(ssh: &Arc<russh::client::Handle<Client>>) -> Result<RawSample, String> {
+async fn collect(ssh: &SshHandle) -> Result<RawSample, String> {
     tokio::time::timeout(SAMPLE_TIMEOUT, monitor::collect(ssh))
         .await
         .map_err(|_| "the host did not answer in time — a hung network mount will do this".to_string())?
@@ -54,7 +54,7 @@ async fn collect(ssh: &Arc<russh::client::Handle<Client>>) -> Result<RawSample, 
 async fn collect_sample(
     state: &AppState,
     session_id: &str,
-    ssh: &Arc<russh::client::Handle<Client>>,
+    ssh: &SshHandle,
     elevated: bool,
 ) -> (Result<RawSample, String>, Option<String>) {
     let mut sample = match collect(ssh).await {
@@ -113,7 +113,7 @@ pub async fn monitor_sample(
     session_id: String,
     elevated: bool,
 ) -> Result<Snapshot, String> {
-    let (ssh, _) = session_ssh(&state, &session_id)?;
+    let (ssh, _) = state.session_ssh(&session_id)?;
     let slot = monitor_slot(&state, &session_id);
 
     // Held across the collection, so overlapping polls queue instead of both
@@ -180,7 +180,7 @@ pub async fn monitor_kill(
     if pid <= 1 {
         return Err("pid 1 is the init system — signalling it would take the host down".into());
     }
-    let (ssh, _) = session_ssh(&state, &session_id)?;
+    let (ssh, _) = state.session_ssh(&session_id)?;
 
     // `pid` is a u32, so it renders as digits and nothing here needs quoting.
     let stat = ssh::exec::run(&ssh, &format!("cat /proc/{pid}/stat"), None)
@@ -216,7 +216,7 @@ pub async fn monitor_ports(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<Vec<ListeningSocket>, String> {
-    let (ssh, _) = session_ssh(&state, &session_id)?;
+    let (ssh, _) = state.session_ssh(&session_id)?;
 
     // Probe-and-fall-back on stdout rather than exit status, the shape
     // `sftp_dir_sizes` uses for `du -b` vs `du -k`: `ss` exits nonzero on a host
@@ -252,7 +252,7 @@ pub async fn monitor_memory_modules(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<MemoryInventory, String> {
-    let (ssh, _) = session_ssh(&state, &session_id)?;
+    let (ssh, _) = state.session_ssh(&session_id)?;
     let mut raw = dimms::collect(&ssh).await.map_err(|e| e.to_string())?;
 
     let mut escalation_failure = None;

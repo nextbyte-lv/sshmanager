@@ -1,8 +1,7 @@
-use std::sync::Arc;
 
 use russh::ChannelMsg;
 
-use super::{client::Client, SshError};
+use super::{client::SshHandle, SshError};
 
 pub struct ExecOutput {
     pub status: u32,
@@ -17,7 +16,7 @@ pub struct ExecOutput {
 // hand a password to a remote command, since anything on the command line is
 // visible to every other user via `ps`.
 pub async fn run(
-    ssh: &Arc<russh::client::Handle<Client>>,
+    ssh: &SshHandle,
     command: &str,
     stdin: Option<&str>,
 ) -> Result<ExecOutput, SshError> {

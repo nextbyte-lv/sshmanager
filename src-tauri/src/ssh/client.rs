@@ -9,6 +9,16 @@ use super::SshError;
 
 pub struct Client;
 
+/// An authenticated connection, shared by the terminal and every extra channel
+/// (SFTP, exec) opened on it. Channel-opening methods take `&self`, so an `Arc`
+/// is enough; all `authenticate_*` calls happen before it is wrapped.
+pub type SshHandle = Arc<client::Handle<Client>>;
+
+/// Polite close; failure is ignored because the connection is going away anyway.
+pub async fn disconnect(handle: &client::Handle<Client>) {
+    let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+}
+
 impl client::Handler for Client {
     type Error = russh::Error;
 

@@ -34,7 +34,7 @@ pub enum SshError {
     #[error("this connection has no private key file configured")]
     MissingKeyPath,
     #[error("{0}")]
-    Monitor(String),
+    Collector(String),
     #[error("sftp error: {}", sftp_reason(.0))]
     Sftp(russh_sftp::client::error::Error),
     #[error("cannot read {path} on the server: {}", sftp_reason(source))]

@@ -8,11 +8,7 @@ use crate::ssh::{self};
 use crate::state::{AppState, SessionHandle};
 use crate::storage::{ConnectionInput, ConnectionProfile};
 
-use super::secret_kind_for;
-
-fn parse_id(id: &str) -> Result<Uuid, String> {
-    Uuid::parse_str(id).map_err(|_| "invalid connection id".to_string())
-}
+use super::{parse_id, secret_kind_for};
 
 #[tauri::command]
 pub async fn open_session(
@@ -48,22 +44,12 @@ pub async fn open_session(
 
 #[tauri::command]
 pub fn send_input(state: State<'_, AppState>, session_id: String, data: String) -> Result<(), String> {
-    let sessions = state.sessions.lock().unwrap();
-    let session = sessions.get(&session_id).ok_or_else(|| "session not found".to_string())?;
-    session
-        .cmd_tx
-        .send(SessionCommand::Write(data.into_bytes()))
-        .map_err(|_| "session already closed".to_string())
+    state.send(&session_id, SessionCommand::Write(data.into_bytes()))
 }
 
 #[tauri::command]
 pub fn resize_session(state: State<'_, AppState>, session_id: String, cols: u16, rows: u16) -> Result<(), String> {
-    let sessions = state.sessions.lock().unwrap();
-    let session = sessions.get(&session_id).ok_or_else(|| "session not found".to_string())?;
-    session
-        .cmd_tx
-        .send(SessionCommand::Resize { cols, rows })
-        .map_err(|_| "session already closed".to_string())
+    state.send(&session_id, SessionCommand::Resize { cols, rows })
 }
 
 #[tauri::command]
@@ -71,8 +57,7 @@ pub fn close_session(state: State<'_, AppState>, session_id: String) -> Result<(
     if let Some(session) = state.sessions.lock().unwrap().remove(&session_id) {
         let _ = session.cmd_tx.send(SessionCommand::Close);
     }
-    state.sftp.lock().unwrap().remove(&session_id);
-    state.monitor.lock().unwrap().remove(&session_id);
+    state.drop_session_caches(&session_id);
     state.watched_files.lock().unwrap().retain(|_, watched| watched.session_id != session_id);
     Ok(())
 }
@@ -107,6 +92,6 @@ pub async fn test_connection(id: Option<String>, input: ConnectionInput, secret:
     };
 
     let session = ssh::client::connect_and_auth(&profile, secret).await.map_err(|e| e.to_string())?;
-    let _ = session.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    ssh::client::disconnect(&session).await;
     Ok(())
 }

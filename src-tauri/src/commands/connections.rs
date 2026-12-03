@@ -1,17 +1,12 @@
 use std::fs;
 
 use tauri::State;
-use uuid::Uuid;
 
 use crate::secrets::{self, SecretKind};
 use crate::state::AppState;
 use crate::storage::{ConnectionInput, ConnectionProfile, ConnectionsExportFile, ExportedConnection};
 
-use super::secret_kind_for;
-
-fn parse_id(id: &str) -> Result<Uuid, String> {
-    Uuid::parse_str(id).map_err(|_| "invalid connection id".to_string())
-}
+use super::{parse_id, secret_kind_for};
 
 #[tauri::command]
 pub fn list_connections(state: State<'_, AppState>) -> Vec<ConnectionProfile> {

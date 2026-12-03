@@ -90,7 +90,7 @@ impl SudoAutofill {
     }
 }
 
-type Established = (Arc<russh::client::Handle<client::Client>>, Channel<russh::client::Msg>);
+type Established = (client::SshHandle, Channel<russh::client::Msg>);
 
 async fn establish(
     profile: &ConnectionProfile,
@@ -116,7 +116,7 @@ pub async fn open(
     cols: u16,
     rows: u16,
     on_event: IpcChannel<TerminalEvent>,
-) -> Result<(mpsc::UnboundedSender<SessionCommand>, Arc<russh::client::Handle<client::Client>>), SshError> {
+) -> Result<(mpsc::UnboundedSender<SessionCommand>, client::SshHandle), SshError> {
     let (session, channel) = establish(&profile, secret.clone(), cols, rows).await?;
 
     let (tx, mut rx) = mpsc::unbounded_channel::<SessionCommand>();
@@ -194,7 +194,7 @@ pub async fn open(
                 }
             }
 
-            let _ = session.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+            client::disconnect(&session).await;
             // A new shell will never show the prompt this was waiting for.
             sudo_autofill = None;
 
@@ -235,8 +235,7 @@ pub async fn open(
                         if let Some(handle) = state.sessions.lock().unwrap().get_mut(&session_id) {
                             handle.ssh = new_session.clone();
                         }
-                        state.sftp.lock().unwrap().remove(&session_id);
-                        state.monitor.lock().unwrap().remove(&session_id);
+                        state.drop_session_caches(&session_id);
                     }
                     session = new_session;
                     channel = new_channel;
@@ -248,15 +247,14 @@ pub async fn open(
                     });
                     if let Some(state) = app.try_state::<AppState>() {
                         state.sessions.lock().unwrap().remove(&session_id);
-                        state.sftp.lock().unwrap().remove(&session_id);
-                        state.monitor.lock().unwrap().remove(&session_id);
+                        state.drop_session_caches(&session_id);
                     }
                     break 'connection;
                 }
             }
         }
 
-        let _ = session.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+        client::disconnect(&session).await;
     });
 
     Ok((tx, session))

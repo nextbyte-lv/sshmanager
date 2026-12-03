@@ -9,7 +9,7 @@ use russh_sftp::client::SftpSession;
 use tauri::ipc::Channel;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::ssh::client::Client;
+use crate::ssh::client::SshHandle;
 use crate::ssh::monitor::{RawSample, Snapshot};
 use crate::ssh::pty::SessionCommand;
 use crate::ssh::sftp::FileSyncEvent;
@@ -17,7 +17,7 @@ use crate::storage::ConnectionsStore;
 
 pub struct SessionHandle {
     pub cmd_tx: UnboundedSender<SessionCommand>,
-    pub ssh: Arc<russh::client::Handle<Client>>,
+    pub ssh: SshHandle,
     // The connection this session was opened from, so operations that need the
     // profile or its stored secret (e.g. a privileged write) can find them.
     pub connection_id: String,
@@ -82,5 +82,29 @@ impl AppState {
             watched_dirs: Mutex::new(HashSet::new()),
             watched_files: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The session's SSH connection and the id of the connection profile it was
+    /// opened from.
+    pub fn session_ssh(&self, session_id: &str) -> Result<(SshHandle, String), String> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions.get(session_id).ok_or_else(|| "session not found".to_string())?;
+        Ok((session.ssh.clone(), session.connection_id.clone()))
+    }
+
+    /// Hands a command to the session's terminal task.
+    pub fn send(&self, session_id: &str, command: SessionCommand) -> Result<(), String> {
+        let sessions = self.sessions.lock().unwrap();
+        let session = sessions.get(session_id).ok_or_else(|| "session not found".to_string())?;
+        session.cmd_tx.send(command).map_err(|_| "session already closed".to_string())
+    }
+
+    /// Forgets everything cached against the session's *connection*. Must run
+    /// whenever that connection goes away or is replaced (close and both reconnect
+    /// outcomes): a stale SFTP channel is dead, and a stale monitor baseline would be
+    /// subtracted from a rebooted host's fresh counters.
+    pub fn drop_session_caches(&self, session_id: &str) {
+        self.sftp.lock().unwrap().remove(session_id);
+        self.monitor.lock().unwrap().remove(session_id);
     }
 }
