@@ -11,6 +11,7 @@ use crate::ssh::{self};
 use crate::state::{AppState, MonitorState};
 
 use super::remote::{last_error_line, run_with_sudo, run_with_sudo_output, shell_quote};
+use super::CommandResult;
 
 // `exec::run` waits on the channel until it ends, with no deadline of its own, so
 // a `df` blocked on a dead NFS mount would leave the poll pending forever and the
@@ -40,6 +41,28 @@ async fn collect(ssh: &SshHandle) -> Result<RawSample, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Runs a collector's privileged fragment under `sudo sh -c` and hands its stdout
+/// to `merge`. Ok when `merge` accepted it; otherwise the reason, for the caller to
+/// wrap in its own words.
+///
+/// The fragment travels as a *command line*, because stdin carries the sudo
+/// password — hence each `PRIVILEGED_COMMAND` stays login-shell safe. Success is
+/// judged on the output, not the status: `ss` exits nonzero on a host where it
+/// cannot name every process, having still listed every socket.
+async fn escalate_fragment(
+    state: &AppState,
+    session_id: &str,
+    fragment: &str,
+    merge: impl FnOnce(&str) -> bool,
+) -> Result<(), String> {
+    let args = format!("sh -c {}", shell_quote(fragment));
+    let output = run_with_sudo_output(state, session_id, &args).await?;
+    if merge(&output.stdout) {
+        return Ok(());
+    }
+    Err(last_error_line(&output.stderr).unwrap_or("sudo produced no output").to_string())
+}
+
 /// One sample, optionally with the privileged lookups overlaid.
 ///
 /// Socket-to-process attribution and reading `/proc/<pid>/exe` both need root for
@@ -65,15 +88,12 @@ async fn collect_sample(
         return (Ok(sample), None);
     }
 
-    let args = format!("sh -c {}", shell_quote(monitor::PRIVILEGED_COMMAND));
-    match run_with_sudo_output(state, session_id, &args).await {
-        // Judged on the output, not the status: `ss` exits nonzero on a host where
-        // it cannot name every process, having still listed every socket.
-        Ok(output) if monitor::merge_privileged(&mut sample, &output.stdout) => (Ok(sample), None),
-        Ok(output) => {
-            let reason = last_error_line(&output.stderr).unwrap_or("sudo produced no output");
-            (Ok(sample), Some(format!("could not read other users' processes: {reason}")))
-        }
+    let escalation = escalate_fragment(state, session_id, monitor::PRIVILEGED_COMMAND, |stdout| {
+        monitor::merge_privileged(&mut sample, stdout)
+    })
+    .await;
+    match escalation {
+        Ok(()) => (Ok(sample), None),
         Err(reason) => (Ok(sample), Some(format!("could not read other users' processes: {reason}"))),
     }
 }
@@ -112,7 +132,7 @@ pub async fn monitor_sample(
     state: State<'_, AppState>,
     session_id: String,
     elevated: bool,
-) -> Result<Snapshot, String> {
+) -> CommandResult<Snapshot> {
     let (ssh, _) = state.session_ssh(&session_id)?;
     let slot = monitor_slot(&state, &session_id);
 
@@ -176,26 +196,25 @@ pub async fn monitor_kill(
     pid: u32,
     start_ticks: u64,
     signal: KillSignal,
-) -> Result<(), String> {
+) -> CommandResult<()> {
     if pid <= 1 {
         return Err("pid 1 is the init system — signalling it would take the host down".into());
     }
     let (ssh, _) = state.session_ssh(&session_id)?;
 
     // `pid` is a u32, so it renders as digits and nothing here needs quoting.
-    let stat = ssh::exec::run(&ssh, &format!("cat /proc/{pid}/stat"), None)
-        .await
-        .map_err(|e| e.to_string())?;
+    let stat = ssh::exec::run(&ssh, &format!("cat /proc/{pid}/stat"), None).await?;
     let live = monitor::starttime_of(&stat.stdout)
         .ok_or_else(|| format!("process {pid} is no longer running"))?;
     if live != start_ticks {
         return Err(format!(
             "pid {pid} now belongs to a different process than the one listed — refresh and try again"
-        ));
+        )
+        .into());
     }
 
     let command = format!("kill -{} {}", signal.name(), pid);
-    let attempt = ssh::exec::run(&ssh, &command, None).await.map_err(|e| e.to_string())?;
+    let attempt = ssh::exec::run(&ssh, &command, None).await?;
     if attempt.status == 0 {
         return Ok(());
     }
@@ -205,7 +224,8 @@ pub async fn monitor_kill(
     // already declines to offer a key passphrase to sudo.
     run_with_sudo(&state, &session_id, &command)
         .await
-        .map_err(|reason| format!("could not signal {pid} ({refusal}), and sudo could not either: {reason}"))
+        .map_err(|reason| format!("could not signal {pid} ({refusal}), and sudo could not either: {reason}"))?;
+    Ok(())
 }
 
 /// Listening TCP/UDP sockets. Naming the process behind one needs root, so this
@@ -215,18 +235,18 @@ pub async fn monitor_kill(
 pub async fn monitor_ports(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<Vec<ListeningSocket>, String> {
+) -> CommandResult<Vec<ListeningSocket>> {
     let (ssh, _) = state.session_ssh(&session_id)?;
 
     // Probe-and-fall-back on stdout rather than exit status, the shape
     // `sftp_dir_sizes` uses for `du -b` vs `du -k`: `ss` exits nonzero on a host
     // where it cannot name every process, yet still prints every socket.
-    let ss = ssh::exec::run(&ssh, "ss -H -tulpn", None).await.map_err(|e| e.to_string())?;
+    let ss = ssh::exec::run(&ssh, "ss -H -tulpn", None).await?;
     if !ss.stdout.trim().is_empty() {
         return Ok(monitor::parse_ss(&ss.stdout));
     }
 
-    let netstat = ssh::exec::run(&ssh, "netstat -tulpn", None).await.map_err(|e| e.to_string())?;
+    let netstat = ssh::exec::run(&ssh, "netstat -tulpn", None).await?;
     if !netstat.stdout.trim().is_empty() {
         return Ok(monitor::parse_netstat(&netstat.stdout));
     }
@@ -234,7 +254,7 @@ pub async fn monitor_ports(
     Err(last_error_line(&netstat.stderr)
         .or_else(|| last_error_line(&ss.stderr))
         .unwrap_or("neither ss nor netstat is available on this host")
-        .to_string())
+        .into())
 }
 
 /// The physical memory modules — DDR generation, size, speed and part number per
@@ -251,24 +271,18 @@ pub async fn monitor_ports(
 pub async fn monitor_memory_modules(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<MemoryInventory, String> {
+) -> CommandResult<MemoryInventory> {
     let (ssh, _) = state.session_ssh(&session_id)?;
-    let mut raw = dimms::collect(&ssh).await.map_err(|e| e.to_string())?;
+    let mut raw = dimms::collect(&ssh).await?;
 
     let mut escalation_failure = None;
     if raw.is_empty() {
-        let args = format!("sh -c {}", shell_quote(dimms::PRIVILEGED_COMMAND));
-        match run_with_sudo_output(&state, &session_id, &args).await {
-            // Judged on the output rather than the status, the same as the
-            // sample's privileged half: what matters is whether a table came back.
-            Ok(output) if dimms::merge_privileged(&mut raw, &output.stdout) => {}
-            Ok(output) => {
-                escalation_failure = Some(
-                    last_error_line(&output.stderr).unwrap_or("sudo produced no output").to_string(),
-                );
-            }
-            Err(reason) => escalation_failure = Some(reason),
-        }
+        // What matters is whether a table came back, not sudo's exit status.
+        escalation_failure = escalate_fragment(&state, &session_id, dimms::PRIVILEGED_COMMAND, |stdout| {
+            dimms::merge_privileged(&mut raw, stdout)
+        })
+        .await
+        .err();
     }
 
     let mut inventory = dimms::inventory(&raw);
@@ -281,8 +295,9 @@ pub async fn monitor_memory_modules(
             ),
             None => "this host publishes no memory module table — virtual machines \
                      usually don't, and EDAC is only present on ECC hardware"
-                .into(),
-        });
+                .to_string(),
+        }
+        .into());
     }
     if inventory.source == Some("edac") {
         inventory.warnings.push(

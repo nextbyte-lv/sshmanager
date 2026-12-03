@@ -8,6 +8,7 @@ use crate::ssh::updates::{self, UpdateStatus};
 use crate::state::AppState;
 
 use super::remote::sudo_credentials;
+use super::CommandResult;
 
 // `exec::run` has no deadline of its own (see tasks/lessons.md). `apt list` reads
 // every package list and can take several seconds on a slow VPS, so this is more
@@ -43,12 +44,12 @@ impl HostAction {
 /// Package-update status. Unprivileged, read-only, and never refreshes the
 /// package lists itself — pending counts are as of the host's last `apt update`.
 #[tauri::command]
-pub async fn updates_status(state: State<'_, AppState>, session_id: String) -> Result<UpdateStatus, String> {
+pub async fn updates_status(state: State<'_, AppState>, session_id: String) -> CommandResult<UpdateStatus> {
     let (ssh, _) = state.session_ssh(&session_id)?;
-    tokio::time::timeout(STATUS_TIMEOUT, updates::collect(&ssh))
+    let status = tokio::time::timeout(STATUS_TIMEOUT, updates::collect(&ssh))
         .await
-        .map_err(|_| "the host did not answer the update check in time".to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(|_| "the host did not answer the update check in time")??;
+    Ok(status)
 }
 
 /// Types the upgrade (or the reboot) into the pane's own terminal and presses
@@ -64,7 +65,7 @@ pub fn updates_run(
     session_id: String,
     as_root: bool,
     action: HostAction,
-) -> Result<(), String> {
+) -> CommandResult<()> {
     let (_, connection_id) = state.session_ssh(&session_id)?;
 
     let command = if as_root {
@@ -80,5 +81,19 @@ pub fn updates_run(
         }
     };
 
-    state.send(&session_id, command)
+    Ok(state.send(&session_id, command)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HostAction;
+    use crate::ssh::collector::assert_login_shell_safe;
+
+    // Typed into the login shell, which may be fish or csh (see `command`).
+    #[test]
+    fn every_host_action_survives_fish_and_csh() {
+        for action in [HostAction::Upgrade, HostAction::Reboot] {
+            assert_login_shell_safe(action.command());
+        }
+    }
 }

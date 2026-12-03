@@ -10,11 +10,10 @@
 use serde::Serialize;
 
 use super::client::SshHandle;
-use super::monitor::split_sections;
-use super::{exec, SshError};
+use super::collector::{self, Incomplete, Sections};
+use super::SshError;
 
-// `.replace("\r\n", "\n")` at the call site, for the same reason monitor.sh needs
-// it: a CRLF checkout would ship `\r` to a remote POSIX shell.
+// Sent and read back as described in `ssh/collector.rs`.
 const COLLECT_SCRIPT: &str = include_str!("updates.sh");
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -64,29 +63,24 @@ pub struct UpdateStatus {
 }
 
 pub async fn collect(ssh: &SshHandle) -> Result<UpdateStatus, SshError> {
-    let script = COLLECT_SCRIPT.replace("\r\n", "\n");
-    let output = exec::run(ssh, "sh", Some(&script)).await?;
-    parse(&output.stdout).map_err(SshError::Collector)
+    let stdout = collector::run_script(ssh, COLLECT_SCRIPT).await?;
+    parse(&stdout).map_err(SshError::Collector)
 }
 
 pub fn parse(stdout: &str) -> Result<UpdateStatus, String> {
-    let sections = split_sections(stdout);
-    if !sections.contains_key("end") {
-        return Err(if sections.is_empty() {
-            "the host produced no output; its login shell may run a forced command".into()
-        } else {
-            "the update check was cut short before it finished".into()
-        });
-    }
-    let section = |name: &str| sections.get(name).copied().unwrap_or("");
+    let sections = Sections::parse(stdout);
+    sections.complete().map_err(|incomplete| match incomplete {
+        Incomplete::Empty => "the host produced no output; its login shell may run a forced command".to_string(),
+        Incomplete::Truncated => "the update check was cut short before it finished".to_string(),
+    })?;
 
-    let os = parse_os_release(section("os"));
+    let os = parse_os_release(sections.get("os"));
     let os_field = |key: &str| os.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
     let debian_like = [os_field("ID"), os_field("ID_LIKE")]
         .into_iter()
         .flatten()
         .any(|ids| ids.split_whitespace().any(|id| id == "debian" || id == "ubuntu"));
-    let apt_present = section("apt").trim() == "present";
+    let apt_present = sections.get("apt").trim() == "present";
 
     let mut status = UpdateStatus {
         supported: debian_like && apt_present,
@@ -95,7 +89,7 @@ pub fn parse(stdout: &str) -> Result<UpdateStatus, String> {
     };
 
     let mut uptime = None;
-    for line in section("clock").lines() {
+    for line in sections.get("clock").lines() {
         match line.split_once(' ') {
             Some(("now", v)) => status.checked_at = v.trim().parse().unwrap_or(0),
             Some(("uptime", v)) => uptime = v.trim().parse::<f64>().ok(),
@@ -104,13 +98,13 @@ pub fn parse(stdout: &str) -> Result<UpdateStatus, String> {
         }
     }
 
-    status.lists_refreshed_at = section("refreshed").lines().filter_map(|l| l.trim().parse().ok()).max();
-    status.packages_changed_at = section("changed").lines().find_map(|l| l.trim().parse().ok());
+    status.lists_refreshed_at = sections.get("refreshed").lines().filter_map(|l| l.trim().parse().ok()).max();
+    status.packages_changed_at = sections.get("changed").lines().find_map(|l| l.trim().parse().ok());
 
-    status.pending = section("pending").lines().filter_map(parse_upgradable).collect();
+    status.pending = sections.get("pending").lines().filter_map(parse_upgradable).collect();
     status.pending_security = status.pending.iter().filter(|p| p.security).count();
 
-    for line in section("reboot").lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in sections.get("reboot").lines().map(str::trim).filter(|l| !l.is_empty()) {
         if line == "required" {
             status.reboot_required = true;
         } else if !status.reboot_packages.iter().any(|p| p == line) {
@@ -119,7 +113,7 @@ pub fn parse(stdout: &str) -> Result<UpdateStatus, String> {
     }
 
     let mut newest_kernel = None;
-    for line in section("kernel").lines() {
+    for line in sections.get("kernel").lines() {
         match line.split_once(' ') {
             Some(("running", v)) if !v.trim().is_empty() => status.running_kernel = Some(v.trim().to_string()),
             Some(("newest", v)) if !v.trim().is_empty() => newest_kernel = Some(v.trim().to_string()),
@@ -133,7 +127,7 @@ pub fn parse(stdout: &str) -> Result<UpdateStatus, String> {
         }
     }
 
-    parse_auto(section("auto"), uptime, &mut status);
+    parse_auto(sections.get("auto"), uptime, &mut status);
     Ok(status)
 }
 
@@ -182,7 +176,7 @@ fn parse_auto(text: &str, uptime: Option<f64>, status: &mut UpdateStatus) {
         } else if let Some(value) = line.strip_prefix("APT::Periodic::Unattended-Upgrade ") {
             // `"1";` — a count of days, where zero (or an empty string) means off.
             let days = value.trim_end_matches(';').trim_matches('"');
-            status.unattended_enabled = days.parse::<u32>().map_or(false, |d| d > 0);
+            status.unattended_enabled = days.parse::<u32>().is_ok_and(|d| d > 0);
         } else if let Some(value) = line.strip_prefix("LoadState=") {
             loaded = value == "loaded";
         } else if let Some(value) = line.strip_prefix("ExecMainExitTimestampMonotonic=") {
