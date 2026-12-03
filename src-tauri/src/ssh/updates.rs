@@ -1,19 +1,9 @@
-//! Package-update status of a Debian/Ubuntu host: when it was last refreshed and
-//! upgraded, what is pending, and whether it is waiting for a reboot.
-//!
-//! Read-only and unprivileged. Running the upgrade itself is not done here — the
-//! frontend types it into the pane's own terminal, so the user sees apt's raw
-//! output, answers sudo and dpkg's config-file prompts themselves, and notices
-//! if the connection drops mid-upgrade.
-
-
 use serde::Serialize;
 
 use super::client::SshHandle;
 use super::collector::{self, Incomplete, Sections};
 use super::SshError;
 
-// Sent and read back as described in `ssh/collector.rs`.
 const COLLECT_SCRIPT: &str = include_str!("updates.sh");
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -21,44 +11,28 @@ pub struct PendingPackage {
     pub name: String,
     pub version: String,
     pub from_version: Option<String>,
-    /// Offered by a `-security` suite (`stable-security`, `noble-security`…).
     pub security: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateStatus {
-    /// False on anything that is not apt-based; the frontend then shows nothing
-    /// rather than a status it cannot back up.
     pub supported: bool,
     pub distro: Option<String>,
-    /// The login user is root, so the upgrade command must not start with
-    /// `sudo` — minimal Debian installs logged into as root often lack it.
+    // Minimal Debian installs logged into as root often have no `sudo` at all.
     pub is_root: bool,
-    /// The host's own clock (epoch seconds). Every age is measured against this
-    /// rather than the local PC's clock.
     pub checked_at: i64,
-    /// Last successful `apt update`, as best the filesystem records it.
     pub lists_refreshed_at: Option<i64>,
-    /// Last install, upgrade or removal (dpkg status database mtime).
     pub packages_changed_at: Option<i64>,
     pub pending: Vec<PendingPackage>,
     pub pending_security: usize,
     pub reboot_required: bool,
-    /// Packages that asked for the reboot, when the host records them.
     pub reboot_packages: Vec<String>,
     pub running_kernel: Option<String>,
-    /// Most recently installed kernel, when it differs from the running one.
     pub newer_kernel: Option<String>,
     pub unattended_installed: bool,
-    /// `APT::Periodic::Unattended-Upgrade` is set to a non-zero value.
     pub unattended_enabled: bool,
-    /// When the daily `apt-daily-upgrade` job last ran. Known across reboots (from
-    /// the timer), unlike its result.
     pub unattended_last_run: Option<i64>,
-    /// systemd's `Result` for that run: `success`, `exit-code`, `timeout`… Only
-    /// known when the run happened since the last boot.
     pub unattended_last_result: Option<String>,
-    /// When the timer will next fire, where systemd can say (JSON output, 250+).
     pub unattended_next_run: Option<i64>,
 }
 
@@ -141,10 +115,7 @@ fn parse_os_release(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// One line of `apt list --upgradable`:
-/// `libssl3t64/stable-security 3.5.6-1~deb13u1 amd64 [upgradable from: 3.5.1-1]`.
-/// The `Listing...` header and anything else without a `name/suite` first word
-/// are skipped.
+// `libssl3t64/stable-security 3.5.6-1~deb13u1 amd64 [upgradable from: 3.5.1-1]`
 fn parse_upgradable(line: &str) -> Option<PendingPackage> {
     let mut words = line.split_whitespace();
     let (name, suites) = words.next()?.split_once('/')?;
@@ -157,8 +128,6 @@ fn parse_upgradable(line: &str) -> Option<PendingPackage> {
         name: name.to_string(),
         version: version.to_string(),
         from_version,
-        // Ubuntu lists every suite offering it, comma-separated:
-        // `noble-updates,noble-security`.
         security: suites.split(',').any(|suite| suite.ends_with("-security")),
     })
 }
@@ -167,16 +136,15 @@ fn parse_auto(text: &str, uptime: Option<f64>, status: &mut UpdateStatus) {
     let mut loaded = false;
     let mut exit_monotonic_us: u64 = 0;
     let mut result = None;
-    let mut timer_last = None;
-    let mut stamp = None;
+    let mut timer_last_run = None;
+    let mut stamp_file_last_run = None;
 
     for line in text.lines().map(str::trim) {
         if line == "installed" {
             status.unattended_installed = true;
         } else if let Some(value) = line.strip_prefix("APT::Periodic::Unattended-Upgrade ") {
-            // `"1";` — a count of days, where zero (or an empty string) means off.
-            let days = value.trim_end_matches(';').trim_matches('"');
-            status.unattended_enabled = days.parse::<u32>().is_ok_and(|d| d > 0);
+            let interval_days = value.trim_end_matches(';').trim_matches('"');
+            status.unattended_enabled = interval_days.parse::<u32>().is_ok_and(|d| d > 0);
         } else if let Some(value) = line.strip_prefix("LoadState=") {
             loaded = value == "loaded";
         } else if let Some(value) = line.strip_prefix("ExecMainExitTimestampMonotonic=") {
@@ -185,36 +153,31 @@ fn parse_auto(text: &str, uptime: Option<f64>, status: &mut UpdateStatus) {
             result = Some(value.to_string());
         } else if let Some(json) = line.strip_prefix("timers ") {
             let (last, next) = parse_timer_json(json);
-            timer_last = last;
+            timer_last_run = last;
             status.unattended_next_run = next;
         } else if let Some(value) = line.strip_prefix("stamp ") {
-            stamp = value.parse::<i64>().ok().filter(|&t| t > 0);
+            stamp_file_last_run = value.parse::<i64>().ok().filter(|&t| t > 0);
         }
     }
 
-    // `systemctl show` answers for a unit that does not exist, with
-    // `Result=success` and a zero timestamp — hence LoadState. Zero on a loaded
-    // unit means it has not run since boot.
-    let since_boot = match uptime {
-        Some(uptime) if loaded && exit_monotonic_us > 0 => {
+    // `systemctl show` answers even for a missing unit, with `Result=success` and a zero timestamp.
+    let ran_since_boot = loaded && exit_monotonic_us > 0;
+    let last_run_since_boot = match uptime {
+        Some(uptime) if ran_since_boot => {
             let boot_time = status.checked_at as f64 - uptime;
             Some((boot_time + exit_monotonic_us as f64 / 1_000_000.0).round() as i64)
         }
         _ => None,
     };
 
-    if since_boot.is_some() {
-        status.unattended_last_run = since_boot;
+    if last_run_since_boot.is_some() {
+        status.unattended_last_run = last_run_since_boot;
         status.unattended_last_result = result;
     } else {
-        // Rebooted since the last run: the timer still knows when, but how it
-        // ended went with the old boot. No result rather than a guessed one.
-        status.unattended_last_run = timer_last.or(stamp);
+        status.unattended_last_run = timer_last_run.or(stamp_file_last_run);
     }
 }
 
-/// `systemctl list-timers --output=json`: `[{"next":µs,"last":µs,…}]`. Zero, or
-/// a missing field, means never / not scheduled.
 fn parse_timer_json(json: &str) -> (Option<i64>, Option<i64>) {
     let Ok(timers) = serde_json::from_str::<Vec<serde_json::Value>>(json) else {
         return (None, None);
@@ -235,7 +198,7 @@ mod tests {
     const DEBIAN13: &str = include_str!("testdata/updates-debian13.txt");
 
     #[test]
-    fn real_debian_sample() {
+    fn real_debian_wsl_sample_without_boot_kernels() {
         let status = parse(DEBIAN13).unwrap();
         assert!(status.supported);
         assert_eq!(status.distro.as_deref(), Some("Debian GNU/Linux 13 (trixie)"));
@@ -253,15 +216,14 @@ mod tests {
                 security: true,
             })
         );
-        // WSL: no /boot kernels to compare against, and no reboot-required file.
         assert!(!status.reboot_required);
         assert_eq!(status.newer_kernel, None);
         assert!(!status.unattended_installed);
         assert!(!status.unattended_enabled);
-        // apt-daily-upgrade.service finished 302.7s after a boot 22288.19s before
-        // the sample was taken.
         assert_eq!(status.checked_at, 1793816190);
-        assert_eq!(status.unattended_last_run, Some((1793816190.0f64 - 22288.19 + 302.7388).round() as i64));
+        let boot_time = 1793816190.0f64 - 22288.19;
+        let service_exit_after_boot = 302.7388;
+        assert_eq!(status.unattended_last_run, Some((boot_time + service_exit_after_boot).round() as i64));
         assert_eq!(status.unattended_last_result.as_deref(), Some("success"));
     }
 
@@ -302,18 +264,15 @@ mod tests {
     }
 
     #[test]
-    fn non_apt_host_is_unsupported() {
+    fn non_debian_host_is_unsupported_even_with_apt() {
         let out = "@@os\nID=fedora\nPRETTY_NAME=\"Fedora Linux 41\"\n@@apt\n@@clock\nnow 1\n@@end\n";
         assert!(!parse(out).unwrap().supported);
-        // An apt binary alone, on something that is not Debian-like, is not enough.
         let out = "@@os\nID=alpine\n@@apt\npresent\n@@end\n";
         assert!(!parse(out).unwrap().supported);
     }
 
-    // The home-server case: the job ran this morning, then the host rebooted, so
-    // the service has no run since boot but the timer still remembers it.
     #[test]
-    fn rebooted_since_the_last_run_still_shows_when() {
+    fn rebooted_since_the_last_run_shows_when_from_the_timer_but_no_stale_result() {
         let out = "@@os\nID=debian\n@@apt\npresent\n@@clock\nnow 1793819089\nuptime 600\nuid 1000\n\
                    @@auto\ninstalled\nAPT::Periodic::Unattended-Upgrade \"1\";\n\
                    Result=success\nExecMainExitTimestampMonotonic=0\nLoadState=loaded\n\
@@ -322,8 +281,6 @@ mod tests {
                    stamp 1793788011\n@@end\n";
         let status = parse(out).unwrap();
         assert_eq!(status.unattended_last_run, Some(1793788011));
-        // How it ended went with the old boot; `Result=success` here is the
-        // default for a unit that has not run, not a real result.
         assert_eq!(status.unattended_last_result, None);
         assert_eq!(status.unattended_next_run, Some(1793851434));
     }

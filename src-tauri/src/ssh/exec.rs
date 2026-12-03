@@ -3,18 +3,15 @@ use russh::ChannelMsg;
 
 use super::{client::SshHandle, SshError};
 
-// Quotes a value for POSIX sh: inside single quotes everything is literal, and an
-// embedded quote is closed, escaped and reopened.
 pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-// The last non-empty stderr line. Both a refusal from `sudo` and a shell's reason
-// for never running a command at all (`du: not found`) end up there, and later
-// lines are the specific ones — earlier output is usually context leading up to it.
 pub fn last_error_line(stderr: &str) -> Option<&str> {
     stderr.lines().map(str::trim).rfind(|line| !line.is_empty())
 }
+
+const FAILURE_STATUS_WHEN_NONE_REPORTED: u32 = 1;
 
 pub struct ExecOutput {
     pub status: u32,
@@ -22,12 +19,6 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
-// Runs a single command on its own channel over an already-authenticated
-// connection — the same `&self` channel-opening trick the SFTP browser uses, so
-// no second TCP connection or auth round-trip. `stdin` is written and the write
-// side closed before the exit status is collected; it is the only safe place to
-// hand a password to a remote command, since anything on the command line is
-// visible to every other user via `ps`.
 pub async fn run(
     ssh: &SshHandle,
     command: &str,
@@ -57,20 +48,15 @@ pub async fn run(
         }
     }
 
-    // No exit status at all means the command never reported one (channel closed
-    // early); treat that as a failure rather than a silent success.
-    Ok(ExecOutput { status: status.unwrap_or(1), stdout, stderr })
+    Ok(ExecOutput { status: status.unwrap_or(FAILURE_STATUS_WHEN_NONE_REPORTED), stdout, stderr })
 }
 
 #[cfg(test)]
 mod tests {
     use super::shell_quote;
 
-    // The remote path comes from the server's own directory listing, so it can hold
-    // anything a filename may hold — it must never be able to end the quoted string
-    // and start a new command.
     #[test]
-    fn quotes_paths_hostile_to_a_shell() {
+    fn quoted_hostile_paths_cannot_end_the_quote_and_start_a_command() {
         assert_eq!(shell_quote("/usr/local/bin/x.sh"), "'/usr/local/bin/x.sh'");
         assert_eq!(shell_quote("/srv/my scripts/x.sh"), "'/srv/my scripts/x.sh'");
         assert_eq!(shell_quote("/tmp/$(id).sh"), "'/tmp/$(id).sh'");

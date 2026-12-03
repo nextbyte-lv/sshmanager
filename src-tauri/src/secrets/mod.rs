@@ -4,7 +4,6 @@ pub use keyring_store::{delete_secret, get_secret, has_secret, set_secret, Secre
 
 use crate::storage::{AuthType, ConnectionProfile};
 
-/// Which stored secret a connection authenticates with: a password, or the key's passphrase.
 impl From<AuthType> for SecretKind {
     fn from(auth_type: AuthType) -> Self {
         match auth_type {
@@ -14,7 +13,6 @@ impl From<AuthType> for SecretKind {
     }
 }
 
-/// The secret saved for `profile`'s own id, username and auth type.
 pub fn profile_secret(profile: &ConnectionProfile) -> Result<Option<String>, String> {
     get_secret(&profile.id.to_string(), &profile.username, profile.auth_type.into())
 }

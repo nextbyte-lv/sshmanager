@@ -1,7 +1,3 @@
-// Editing a remote file with a local application: download it into a cache that
-// mirrors the remote path, watch that copy, and upload it back whenever it is
-// saved.
-
 use std::path::{Path, PathBuf};
 
 use tauri::ipc::Channel;
@@ -14,8 +10,7 @@ use crate::state::{AppState, FileStamp, WatchedFile};
 use super::elevate::{elevated_write, sudo_if_denied};
 use super::get_sftp;
 
-// Maps a remote path onto a local cache path, mirroring the remote directory
-// structure so the file keeps its name/extension for OS file-association lookup.
+// Mirrors the remote path so the file keeps its extension for the OS's file association.
 fn local_edit_path(app: &AppHandle, session_id: &str, remote_path: &str) -> CommandResult<PathBuf> {
     if remote_path.split('/').any(|segment| segment == "..") {
         return Err("invalid remote path".into());
@@ -43,20 +38,22 @@ pub async fn sftp_open_file(
     }
     sftp::download(&session, &remote_path, &local_path.to_string_lossy()).await?;
 
-    // Recorded before the watch is (re-)armed so the download's own write to the
-    // watched directory is recognised as "not an edit" and never uploaded back.
-    let synced = tokio::fs::metadata(&local_path).await.ok().as_ref().and_then(FileStamp::of);
+    let downloaded_stamp = tokio::fs::metadata(&local_path).await.ok().as_ref().and_then(FileStamp::of);
 
     state.watched_files.lock().unwrap().insert(
         local_path.clone(),
-        WatchedFile { session_id: session_id.clone(), remote_path: remote_path.clone(), on_event, synced },
+        WatchedFile {
+            session_id: session_id.clone(),
+            remote_path: remote_path.clone(),
+            on_event,
+            synced: downloaded_stamp,
+        },
     );
 
     if let Some(parent) = local_path.parent() {
         let parent = parent.to_path_buf();
         let mut dirs = state.watched_dirs.lock().unwrap();
-        // Recorded only once the watch is armed: a failed `watch()` must leave the
-        // directory unrecorded, or no later open would ever try to arm it again.
+        // Inserted only after `watch()` succeeds, so a failed watch is retried on the next open.
         if !dirs.contains(&parent) {
             state
                 .file_watcher
@@ -72,10 +69,6 @@ pub async fn sftp_open_file(
     Ok(local_path.to_string_lossy().into_owned())
 }
 
-// Called (via a spawned task per changed path) from the debounced filesystem
-// watcher set up in lib.rs::setup. Re-uploads a locally-edited file back to
-// the remote path it was opened from, reporting progress on the channel that
-// was registered when the file was opened.
 pub fn handle_fs_events(app: AppHandle, events: Vec<notify_debouncer_mini::DebouncedEvent>) {
     for event in events {
         let app = app.clone();
@@ -102,9 +95,8 @@ async fn upload_watched_file(app: &AppHandle, path: &Path) {
     };
     let stamp = FileStamp::of(&meta);
 
-    // Not every event on a watched directory is an edit: our own download writes
-    // there, and editors touch attributes. Only sync when the contents moved on.
-    if stamp.is_some() && stamp == synced {
+    let unchanged_since_last_sync = stamp.is_some() && stamp == synced;
+    if unchanged_since_last_sync {
         return;
     }
 
@@ -123,8 +115,6 @@ async fn upload_watched_file(app: &AppHandle, path: &Path) {
     }
 }
 
-// Writes the edited file back, escalating to sudo only if the server refuses the
-// plain SFTP write for lack of permission. Returns whether escalation was used.
 async fn sync_watched_file(
     state: &AppState,
     session_id: &str,

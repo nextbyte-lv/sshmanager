@@ -18,8 +18,6 @@ const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 
 pub enum SessionCommand {
     Write(Vec<u8>),
-    /// Type `line` into the shell, then answer one sudo prompt with `autofill`'s
-    /// password if (and only if) its exact prompt shows up in the output.
     WriteWithSudo { line: Vec<u8>, autofill: SudoAutofill },
     Resize { cols: u16, rows: u16 },
     Close,
@@ -35,58 +33,50 @@ pub enum TerminalEvent {
     Reconnected,
 }
 
-// Long enough for a slow login shell to start the command; short enough that a
-// sudo which never prompted (NOPASSWD, a cached timestamp) does not leave the
-// password armed for an unrelated prompt much later.
-const SUDO_AUTOFILL_WINDOW: Duration = Duration::from_secs(60);
+// Long enough for a slow login shell to start the command; short enough that a sudo
+// which never prompted (NOPASSWD, cached timestamp) does not leave the password armed.
+const SUDO_AUTOFILL_DISARMS_AFTER: Duration = Duration::from_secs(60);
+const PTY_ENTER: &str = "\r";
 
-/// A one-shot answer to a sudo prompt in an interactive terminal.
-///
-/// The command is run with a custom `sudo -p` prompt containing `%u`, and only the
-/// *expanded* form (`… password for alice: `) is matched. The shell's echo of the
-/// command line carries the literal `%u`, so typing the command can never match
-/// its own prompt. A wrong password makes sudo ask again — by then this has
-/// disarmed, and the user answers it themselves instead of the app retrying a bad
-/// password until the account locks.
 pub struct SudoAutofill {
     prompt: String,
     password: String,
     deadline: Instant,
-    // The end of the output seen so far: a prompt can arrive split across two
-    // channel messages.
-    tail: String,
+    unmatched_output_tail: String,
 }
 
 impl SudoAutofill {
     pub fn new(prompt: String, password: String) -> Self {
-        Self { prompt, password, deadline: Instant::now() + SUDO_AUTOFILL_WINDOW, tail: String::new() }
+        Self {
+            prompt,
+            password,
+            deadline: Instant::now() + SUDO_AUTOFILL_DISARMS_AFTER,
+            unmatched_output_tail: String::new(),
+        }
     }
 
     pub fn expired(&self) -> bool {
         Instant::now() > self.deadline
     }
 
-    /// Feeds terminal output; true once the prompt has appeared.
     pub fn feed(&mut self, text: &str) -> bool {
-        self.tail.push_str(text);
-        if self.tail.contains(&self.prompt) {
+        self.unmatched_output_tail.push_str(text);
+        if self.unmatched_output_tail.contains(&self.prompt) {
             return true;
         }
-        // Keep just enough to catch a prompt split at any point.
-        let keep = self.prompt.len();
-        if self.tail.len() > keep {
-            let mut cut = self.tail.len() - keep;
-            while !self.tail.is_char_boundary(cut) {
+        let enough_to_catch_a_split_prompt = self.prompt.len();
+        if self.unmatched_output_tail.len() > enough_to_catch_a_split_prompt {
+            let mut cut = self.unmatched_output_tail.len() - enough_to_catch_a_split_prompt;
+            while !self.unmatched_output_tail.is_char_boundary(cut) {
                 cut += 1;
             }
-            self.tail.drain(..cut);
+            self.unmatched_output_tail.drain(..cut);
         }
         false
     }
 
-    /// The bytes to type: sudo reads a line, and a PTY's Enter is `\r`.
     pub fn answer(self) -> Vec<u8> {
-        format!("{}\r", self.password).into_bytes()
+        format!("{}{PTY_ENTER}", self.password).into_bytes()
     }
 }
 
@@ -129,24 +119,20 @@ pub async fn open(
         let mut rows = rows;
         let mut sudo_autofill: Option<SudoAutofill> = None;
 
-        'connection: loop {
-            // This inner loop only exits via a plain `break` when the connection has
-            // dropped out from under us (write failure, or the channel ending without an
-            // exit status) — every other end-of-session path breaks 'connection directly,
-            // skipping the reconnect attempt below entirely.
-            loop {
+        'session: loop {
+            'while_connected: loop {
                 tokio::select! {
                     cmd = rx.recv() => {
                         match cmd {
                             Some(SessionCommand::Write(data)) => {
                                 if channel.data_bytes(data).await.is_err() {
-                                    break;
+                                    break 'while_connected;
                                 }
                             }
                             Some(SessionCommand::WriteWithSudo { line, autofill }) => {
                                 sudo_autofill = Some(autofill);
                                 if channel.data_bytes(line).await.is_err() {
-                                    break;
+                                    break 'while_connected;
                                 }
                             }
                             Some(SessionCommand::Resize { cols: new_cols, rows: new_rows }) => {
@@ -156,7 +142,7 @@ pub async fn open(
                             }
                             Some(SessionCommand::Close) | None => {
                                 let _ = channel.close().await;
-                                break 'connection;
+                                break 'session;
                             }
                         }
                     }
@@ -170,11 +156,11 @@ pub async fn open(
                                 if sudo_autofill.as_mut().is_some_and(|a| a.feed(&text)) {
                                     let answer = sudo_autofill.take().unwrap().answer();
                                     if channel.data_bytes(answer).await.is_err() {
-                                        break;
+                                        break 'while_connected;
                                     }
                                 }
                                 if on_event.send(TerminalEvent::Data { data: text }).is_err() {
-                                    break 'connection;
+                                    break 'session;
                                 }
                             }
                             Some(ChannelMsg::ExtendedData { data, .. }) => {
@@ -183,10 +169,10 @@ pub async fn open(
                             }
                             Some(ChannelMsg::ExitStatus { exit_status }) => {
                                 let _ = on_event.send(TerminalEvent::Closed { code: Some(exit_status) });
-                                break 'connection;
+                                break 'session;
                             }
                             Some(ChannelMsg::Close) | Some(ChannelMsg::Eof) | None => {
-                                break;
+                                break 'while_connected;
                             }
                             _ => {}
                         }
@@ -195,7 +181,6 @@ pub async fn open(
             }
 
             client::disconnect(&session).await;
-            // A new shell will never show the prompt this was waiting for.
             sudo_autofill = None;
 
             let mut reconnected = None;
@@ -208,20 +193,18 @@ pub async fn open(
                         break 'retry;
                     }
                     Err(_) if attempt < MAX_RECONNECT_ATTEMPTS => {
-                        // Wait out the backoff, but let an explicit close cut it short. Any
-                        // other command received during backoff (typed input, a resize) is
-                        // discarded rather than replayed after reconnect.
+                        let close_requested_discarding_other_input = async {
+                            loop {
+                                match rx.recv().await {
+                                    Some(SessionCommand::Close) | None => break,
+                                    _ => continue,
+                                }
+                            }
+                        };
                         tokio::select! {
                             _ = sleep(RECONNECT_DELAY) => {}
-                            _ = async {
-                                loop {
-                                    match rx.recv().await {
-                                        Some(SessionCommand::Close) | None => break,
-                                        _ => continue,
-                                    }
-                                }
-                            } => {
-                                break 'connection;
+                            _ = close_requested_discarding_other_input => {
+                                break 'session;
                             }
                         }
                     }
@@ -248,7 +231,7 @@ pub async fn open(
                     if let Some(state) = app.try_state::<AppState>() {
                         state.forget_session(&session_id);
                     }
-                    break 'connection;
+                    break 'session;
                 }
             }
         }
@@ -268,7 +251,6 @@ mod tests {
     #[test]
     fn ignores_the_echoed_command_and_matches_the_expanded_prompt() {
         let mut autofill = SudoAutofill::new(PROMPT.into(), "pw".into());
-        // The shell's echo of the typed line has the unexpanded `%u`.
         assert!(!autofill.feed("$ sudo -p '[sudo via SshManager] password for %u: ' sh -c 'apt update'\r
 "));
         assert!(autofill.feed(PROMPT));
@@ -284,10 +266,9 @@ mod tests {
     }
 
     #[test]
-    fn a_different_user_is_not_answered() {
+    fn neither_a_different_user_nor_long_multibyte_output_is_answered() {
         let mut autofill = SudoAutofill::new(PROMPT.into(), "pw".into());
         assert!(!autofill.feed("[sudo via SshManager] password for bob: "));
-        // Multi-byte output does not trip the tail trimming.
         assert!(!autofill.feed(&"ā".repeat(200)));
     }
 }

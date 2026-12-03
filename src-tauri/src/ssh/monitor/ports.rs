@@ -1,6 +1,3 @@
-// Listening TCP/UDP sockets, for the ports view. Read on demand from `ss` or, where
-// that is missing, `netstat` — not part of the polled sample.
-
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -8,27 +5,22 @@ pub struct ListeningSocket {
     pub protocol: String,
     pub address: String,
     pub port: String,
-    /// `None` when the listener belongs to another user -- naming it needs root,
-    /// and the panel says so rather than escalating uninvited.
     pub process: Option<String>,
 }
 
-// An address is split at its *last* colon, so `[::]:22` and `0.0.0.0:22` both
-// come apart correctly.
 pub(super) fn split_address(endpoint: &str) -> (String, String) {
     match endpoint.rfind(':') {
-        Some(at) => (endpoint[..at].to_string(), endpoint[at + 1..].to_string()),
+        Some(last_colon) => (endpoint[..last_colon].to_string(), endpoint[last_colon + 1..].to_string()),
         None => (endpoint.to_string(), String::new()),
     }
 }
 
-/// `ss -H -tulpn`: netid, state, recv-q, send-q, local, peer, then an optional
-/// `users:(("name",pid=N,fd=M))`.
 pub fn parse_ss(text: &str) -> Vec<ListeningSocket> {
     text.lines()
         .filter_map(|line| {
             let f: Vec<&str> = line.split_whitespace().collect();
-            let (address, port) = split_address(f.get(4)?);
+            let local_address = f.get(4)?;
+            let (address, port) = split_address(local_address);
             let process = f.get(6).and_then(|users| {
                 let name = users.split('"').nth(1)?;
                 match users.split("pid=").nth(1).and_then(|rest| rest.split(',').next()) {
@@ -41,15 +33,15 @@ pub fn parse_ss(text: &str) -> Vec<ListeningSocket> {
         .collect()
 }
 
-/// `netstat -tulpn`: proto, recv-q, send-q, local, foreign, then `LISTEN` for tcp
-/// only, then `pid/program` (or `-` without the privilege to see it).
 pub fn parse_netstat(text: &str) -> Vec<ListeningSocket> {
     text.lines()
         .filter(|line| line.starts_with("tcp") || line.starts_with("udp"))
         .filter_map(|line| {
             let f: Vec<&str> = line.split_whitespace().collect();
-            let (address, port) = split_address(f.get(3)?);
-            let process = f.last().filter(|last| last.contains('/')).and_then(|last| {
+            let local_address = f.get(3)?;
+            let (address, port) = split_address(local_address);
+            let pid_and_program = f.last().filter(|last| last.contains('/'));
+            let process = pid_and_program.and_then(|last| {
                 let (pid, name) = last.split_once('/')?;
                 Some(format!("{name} ({pid})"))
             });
@@ -72,13 +64,12 @@ mod tests {
         assert_eq!(parsed.len(), 4);
         assert_eq!((parsed[0].address.as_str(), parsed[0].port.as_str()), ("0.0.0.0", "22"));
         assert_eq!(parsed[0].process.as_deref(), Some("sshd (800)"));
-        // An IPv6 address must split at its last colon, not its first.
-        assert_eq!((parsed[1].address.as_str(), parsed[1].port.as_str()), ("[::]", "443"));
-        // No `users:` column at all is a listener we lack the privilege to name --
-        // which is what unprivileged `ss` prints for every row.
-        assert_eq!(parsed[2].process, None);
-        // A wildcard bind has no host part in front of the colon.
-        assert_eq!((parsed[3].address.as_str(), parsed[3].port.as_str()), ("*", "3306"));
+        let ipv6_split_at_last_colon = &parsed[1];
+        assert_eq!((ipv6_split_at_last_colon.address.as_str(), ipv6_split_at_last_colon.port.as_str()), ("[::]", "443"));
+        let unprivileged_row_without_users = &parsed[2];
+        assert_eq!(unprivileged_row_without_users.process, None);
+        let wildcard_bind = &parsed[3];
+        assert_eq!((wildcard_bind.address.as_str(), wildcard_bind.port.as_str()), ("*", "3306"));
 
         let netstat = "Active Internet connections (only servers)\n\
                        Proto Recv-Q Send-Q Local Address Foreign Address State PID/Program name\n\
@@ -88,8 +79,8 @@ mod tests {
         let parsed = parse_netstat(netstat);
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].process.as_deref(), Some("sshd (800)"));
-        // `-` is netstat's "you are not root", not a process named "-".
-        assert_eq!(parsed[1].process, None);
+        let dash_meaning_not_root = &parsed[1];
+        assert_eq!(dash_meaning_not_root.process, None);
         assert_eq!((parsed[2].protocol.as_str(), parsed[2].port.as_str()), ("udp", "68"));
         assert_eq!(parsed[2].process.as_deref(), Some("dhclient (700)"));
     }

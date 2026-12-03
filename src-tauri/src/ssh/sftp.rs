@@ -10,10 +10,7 @@ use super::{client::SshHandle, SshError};
 
 const UPLOAD_CHUNK_SIZE: usize = 256 * 1024;
 
-// The mode half of an SFTP `permissions` attribute: three special bits
-// (setuid/setgid/sticky) above the owner/group/other r-w-x triads. The bits above
-// these hold the file *type*, which chmod cannot change and a setstat must not
-// send.
+// The bits above these hold the file type, which a setstat must never send.
 pub const MODE_BITS: u32 = 0o7777;
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,14 +36,7 @@ pub enum UploadEvent {
     Done { uploaded: u32, skipped: u32, failed: u32 },
 }
 
-// The one operation the server refused, handed back to the caller so it can be
-// retried under sudo. SFTP has no privilege escalation of its own — the subsystem
-// runs as the login user, so a root-owned target cannot be written no matter what
-// the request says — and this module has no exec channel, no credentials and no
-// business growing either. `commands::sftp` supplies the retry.
-//
-// Owned rather than borrowed so the future the caller's closure returns is one
-// concrete type; both allocations are noise next to a file transfer.
+// Owned rather than borrowed so the future the caller's closure returns is one concrete type.
 #[derive(Debug, Clone)]
 pub enum Elevate {
     MakeDir { remote: String },
@@ -80,8 +70,7 @@ pub async fn list_dir(sftp: &SftpSession, path: &str) -> Result<Vec<SftpEntry>, 
             SftpEntry {
                 name: entry.file_name(),
                 is_dir: file_type.is_dir(),
-                // A directory listing carries lstat attributes, so this is the
-                // link's own type — and the mode below is the link's own mode.
+                // Listing attributes are lstat's: the link's own type and mode, never its target's.
                 is_symlink: file_type.is_symlink(),
                 size: metadata.size,
                 modified: metadata.mtime.map(|m| m as i64),
@@ -104,6 +93,10 @@ pub async fn download(sftp: &SftpSession, remote_path: &str, local_path: &str) -
     Ok(())
 }
 
+fn is_self_or_parent_entry(name: &str) -> bool {
+    name == "." || name == ".."
+}
+
 fn join_remote(dir: &str, name: &str) -> String {
     format!("{}/{}", dir.trim_end_matches('/'), name)
 }
@@ -112,9 +105,6 @@ fn local_mtime_secs(meta: &std::fs::Metadata) -> Option<u32> {
     meta.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs() as u32)
 }
 
-// Streams a local file's contents onto a remote path, replacing whatever is there.
-// Split out from `upload_file` so callers that have already decided to transfer —
-// e.g. staging content for a privileged write — can skip the freshness check.
 pub(crate) async fn copy_to_remote(
     sftp: &SftpSession,
     local_path: &Path,
@@ -143,9 +133,6 @@ pub(crate) async fn copy_to_remote(
     Ok(())
 }
 
-// Uploads a single file, skipping the transfer if a remote file already exists with the
-// same size and mtime (rsync's default "quick check"). Returns true if the file was
-// actually transferred, false if it was skipped.
 pub(crate) async fn upload_file(
     sftp: &SftpSession,
     local_path: &Path,
@@ -157,11 +144,9 @@ pub(crate) async fn upload_file(
     let local_mtime = local_mtime_secs(local_meta);
 
     if let Some(local_mtime) = local_mtime {
-        if let Ok(remote_meta) = sftp.metadata(remote_path).await {
-            if remote_meta.size == Some(local_size) && remote_meta.mtime == Some(local_mtime) {
-                on_event(UploadEvent::Skipped { path: remote_path.to_string(), total_bytes: local_size });
-                return Ok(false);
-            }
+        if remote_has_same_size_and_mtime(sftp, remote_path, local_size, local_mtime).await {
+            on_event(UploadEvent::Skipped { path: remote_path.to_string(), total_bytes: local_size });
+            return Ok(false);
         }
     }
 
@@ -179,8 +164,13 @@ pub(crate) async fn upload_file(
     Ok(true)
 }
 
-// Uploads a local file or directory tree to the remote path, recursing into
-// subdirectories and skipping files that are already identical on the remote.
+async fn remote_has_same_size_and_mtime(sftp: &SftpSession, remote_path: &str, size: u64, mtime: u32) -> bool {
+    match sftp.metadata(remote_path).await {
+        Ok(remote_meta) => remote_meta.size == Some(size) && remote_meta.mtime == Some(mtime),
+        Err(_) => false,
+    }
+}
+
 pub async fn upload_path<F, Fut>(
     sftp: &SftpSession,
     local_root: &Path,
@@ -225,14 +215,9 @@ where
             match upload_file(sftp, &local, &remote, &meta, on_event).await {
                 Ok(true) => tally.uploaded += 1,
                 Ok(false) => tally.skipped += 1,
-                // A file inside a root-owned directory — including one this walk
-                // just had to create under sudo — is refused the same way its
-                // parent was, so it takes the same retry.
                 Err(e) if e.is_permission_denied() => {
                     match elevate(Elevate::PutFile { local, remote: remote.clone() }).await {
-                        // `Started` was already sent before the refusal and the
-                        // retry reports its own progress, so all that is missing
-                        // is the file's ending.
+                        // `Started` went out before the refusal and the retry reports its own progress.
                         Ok(()) => {
                             tally.uploaded += 1;
                             on_event(UploadEvent::FileDone { path: remote });
@@ -249,7 +234,6 @@ where
     Ok(())
 }
 
-// What `upload_path` has done so far, reported as its closing `Done` event.
 #[derive(Default)]
 struct Tally {
     uploaded: u32,
@@ -258,7 +242,6 @@ struct Tally {
 }
 
 impl Tally {
-    // Counts one entry as failed and tells the panel which one and why.
     fn fail(&mut self, on_event: &impl Fn(UploadEvent), path: String, message: String) {
         self.failed += 1;
         on_event(UploadEvent::FileError { path, message });
@@ -269,8 +252,6 @@ impl Tally {
     }
 }
 
-// Makes sure `remote` exists as a directory, creating it — under sudo if the
-// server refuses for lack of permission — when it doesn't.
 async fn ensure_remote_dir<F, Fut>(sftp: &SftpSession, remote: &str, elevate: &F) -> Result<(), String>
 where
     F: Fn(Elevate) -> Fut,
@@ -281,38 +262,20 @@ where
     };
     let refused = SshError::RemoteWrite { path: remote.to_string(), source };
     match sftp.metadata(remote).await {
-        // Already there and already a directory: creating it was never the
-        // point, so the failure means nothing.
         Ok(remote_meta) if remote_meta.is_dir() => Ok(()),
-        // A folder upload landing in a parent the login user cannot write is the
-        // common failure here, and it is exactly what sudo exists for. Same rule
-        // as the write, delete and chmod paths: escalate only a refusal for lack
-        // of permission, never a generic failure.
         _ if refused.is_permission_denied() => elevate(Elevate::MakeDir { remote: remote.to_string() }).await,
         _ => Err(refused.to_string()),
     }
 }
 
-// What an upload is about to move, counted before it starts. `upload_path`
-// discovers files lazily off a stack, so it can only ever report what it has
-// already done — there is no denominator to show a progress bar until someone
-// walks the tree ahead of it, which is this.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct LocalScan {
     pub files: u32,
     pub bytes: u64,
 }
 
-// Counts the files an `upload_path` over these same roots would transfer, and
-// their total size. Purely local — no SFTP session, no network — so it costs a
-// metadata walk and nothing else.
-//
-// The traversal deliberately mirrors `upload_path`'s exactly: same stack, same
-// `tokio::fs::metadata` (which follows symlinks, as the upload does), and the
-// same treatment of an unreadable entry — skipped here, counted as a failure
-// there, so neither one contributes to the total. A count produced by a
-// different walk than the one that runs would be a progress bar that stops at
-// 94% or claims 103%.
+// Must walk exactly as `upload_path` does (symlink-following metadata, same skips),
+// or the progress bar it feeds stops short of or runs past 100%.
 pub async fn scan_local_paths(roots: &[PathBuf]) -> LocalScan {
     let mut stack: Vec<PathBuf> = roots.to_vec();
     let mut scan = LocalScan::default();
@@ -351,12 +314,7 @@ async fn remove_file(sftp: &SftpSession, path: &str) -> Result<(), SshError> {
         .map_err(|source| SshError::RemoteDelete { path: path.to_string(), source })
 }
 
-// SFTP's RMDIR removes only *empty* directories — there is no recursive delete in
-// the protocol — so the tree has to be walked and emptied first. Collects
-// directories breadth-first while deleting the files it passes, then removes the
-// directories in reverse discovery order, which guarantees children go before the
-// parent that holds them. Iterative rather than recursive to keep the future sized
-// (an async fn cannot recurse without boxing).
+// SFTP's RMDIR removes only empty directories, hence files first, then directories in reverse discovery order.
 async fn remove_dir_all(sftp: &SftpSession, root: &str) -> Result<(), SshError> {
     let mut dirs = vec![root.to_string()];
     let mut next = 0;
@@ -366,14 +324,10 @@ async fn remove_dir_all(sftp: &SftpSession, root: &str) -> Result<(), SshError> 
         next += 1;
 
         for entry in list_dir(sftp, &dir).await? {
-            // `read_dir` filters these, but nothing this destructive should depend
-            // on that: recursing into `..` would walk *up* and delete the parent.
-            if entry.name == "." || entry.name == ".." {
+            if is_self_or_parent_entry(&entry.name) {
                 continue;
             }
             let child = join_remote(&dir, &entry.name);
-            // A symlink reports as a file here (directory listings carry lstat
-            // attributes), so links are unlinked rather than followed and emptied.
             if entry.is_dir {
                 dirs.push(child);
             } else {
@@ -392,11 +346,6 @@ pub async fn rename(sftp: &SftpSession, from: &str, to: &str) -> Result<(), SshE
     sftp.rename(from, to).await.map_err(SshError::Sftp)
 }
 
-// Changes one entry's mode. Only the mode bits are sent: a setstat whose
-// `permissions` field still carried the type bits read back from a listing would
-// be asking the server to chmod a file into a different kind of file. OpenSSH
-// masks the value before calling chmod(2), but nothing in the protocol says a
-// server must.
 pub async fn set_mode(sftp: &SftpSession, path: &str, mode: u32) -> Result<(), SshError> {
     let mut attrs = Metadata::empty();
     attrs.permissions = Some(mode & MODE_BITS);
@@ -405,11 +354,7 @@ pub async fn set_mode(sftp: &SftpSession, path: &str, mode: u32) -> Result<(), S
         .map_err(|source| SshError::RemoteChmod { path: path.to_string(), source })
 }
 
-// Changes one entry's owner and group. SFTP v3 carries the two ids as a single
-// attribute — there is no setting one without the other — so the caller passes
-// the current value for whichever it isn't changing. A login user may only hand
-// a file to a group it belongs to, and never to another user; everything else
-// comes back as permission denied, which is the caller's cue to try sudo.
+// SFTP v3 sets uid and gid as one attribute, so the caller passes the current value of the unchanged one.
 pub async fn set_owner(sftp: &SftpSession, path: &str, uid: u32, gid: u32) -> Result<(), SshError> {
     let mut attrs = Metadata::empty();
     attrs.uid = Some(uid);
@@ -419,21 +364,9 @@ pub async fn set_owner(sftp: &SftpSession, path: &str, uid: u32, gid: u32) -> Re
         .map_err(|source| SshError::RemoteChown { path: path.to_string(), source })
 }
 
-// Every path under `root`, root included, in the order a recursive setstat must
-// visit them: files first, then directories deepest-first. SFTP has no recursive
-// setstat, so the tree is walked the same way the recursive delete walks it.
-//
-// The walk is completed *before* anything is changed. Applying as we discover
-// would let a chmod lock itself out — a mode without owner execute (0644, 0600)
-// on a directory we still have to descend into makes the next `read_dir` fail —
-// and the same ordering means a half-finished run never leaves an unreachable
-// directory behind. A chown can't lock the walk out that way, but shares the
-// order because it costs nothing.
-//
-// Symlinks are skipped: a setstat follows the link, so changing one would
-// silently change whatever it points at, possibly outside this tree. `chmod -R`
-// and `chown -R` leave link targets alone for the same reason.
-async fn setstat_order(sftp: &SftpSession, root: &str) -> Result<Vec<String>, SshError> {
+// Walked in full before anything changes: a chmod dropping execute on a directory would
+// lock the walk out of it. Symlinks are skipped because a setstat follows them.
+async fn files_then_dirs_deepest_first(sftp: &SftpSession, root: &str) -> Result<Vec<String>, SshError> {
     let mut dirs = vec![root.to_string()];
     let mut files: Vec<String> = Vec::new();
     let mut next = 0;
@@ -443,7 +376,7 @@ async fn setstat_order(sftp: &SftpSession, root: &str) -> Result<Vec<String>, Ss
         next += 1;
 
         for entry in list_dir(sftp, &dir).await? {
-            if entry.name == "." || entry.name == ".." || entry.is_symlink {
+            if is_self_or_parent_entry(&entry.name) || entry.is_symlink {
                 continue;
             }
             let child = join_remote(&dir, &entry.name);
@@ -459,17 +392,15 @@ async fn setstat_order(sftp: &SftpSession, root: &str) -> Result<Vec<String>, Ss
     Ok(files)
 }
 
-// Applies one mode to a whole subtree, like `chmod -R`.
 pub async fn set_mode_recursive(sftp: &SftpSession, root: &str, mode: u32) -> Result<(), SshError> {
-    for path in setstat_order(sftp, root).await? {
+    for path in files_then_dirs_deepest_first(sftp, root).await? {
         set_mode(sftp, &path, mode).await?;
     }
     Ok(())
 }
 
-// Applies one owner and group to a whole subtree, like `chown -R`.
 pub async fn set_owner_recursive(sftp: &SftpSession, root: &str, uid: u32, gid: u32) -> Result<(), SshError> {
-    for path in setstat_order(sftp, root).await? {
+    for path in files_then_dirs_deepest_first(sftp, root).await? {
         set_owner(sftp, &path, uid, gid).await?;
     }
     Ok(())
@@ -479,16 +410,14 @@ pub async fn set_owner_recursive(sftp: &SftpSession, root: &str, uid: u32, gid: 
 mod scan_tests {
     use super::*;
 
-    // A temp tree that removes itself, so a failing assert cannot leave litter in
-    // %TEMP% for the next run to trip over.
-    struct TempTree(PathBuf);
+    struct SelfDeletingTempTree(PathBuf);
 
-    impl TempTree {
+    impl SelfDeletingTempTree {
         fn new() -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("sshmanager-scan-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
-            TempTree(dir)
+            SelfDeletingTempTree(dir)
         }
 
         fn file(&self, rel: &str, bytes: usize) -> PathBuf {
@@ -499,7 +428,7 @@ mod scan_tests {
         }
     }
 
-    impl Drop for TempTree {
+    impl Drop for SelfDeletingTempTree {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
@@ -507,7 +436,7 @@ mod scan_tests {
 
     #[tokio::test]
     async fn counts_every_file_in_the_tree_and_no_directories() {
-        let tree = TempTree::new();
+        let tree = SelfDeletingTempTree::new();
         tree.file("top.bin", 10);
         tree.file("sub/one.bin", 20);
         tree.file("sub/deeper/two.bin", 30);
@@ -515,16 +444,13 @@ mod scan_tests {
 
         let scan = scan_local_paths(std::slice::from_ref(&tree.0)).await;
 
-        // Four directories were walked (root, sub, deeper, empty) and none of them
-        // counts: the denominator has to match the files `upload_path` transfers,
-        // and a directory is a `create_dir`, not a transfer.
         assert_eq!(scan.files, 3);
         assert_eq!(scan.bytes, 60);
     }
 
     #[tokio::test]
     async fn sums_across_every_selected_root() {
-        let tree = TempTree::new();
+        let tree = SelfDeletingTempTree::new();
         let a = tree.file("a.bin", 5);
         let b = tree.file("dir/b.bin", 7);
 
@@ -540,13 +466,10 @@ mod scan_tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_root_is_skipped_the_way_the_upload_fails_it() {
-        let tree = TempTree::new();
+    async fn an_unstattable_root_is_left_out_of_the_total_as_upload_path_fails_it() {
+        let tree = SelfDeletingTempTree::new();
         tree.file("real.bin", 4);
 
-        // `upload_path` turns a root it cannot stat into a `FileError` and counts
-        // it under `failed`, never under `uploaded` — so it must not be in the
-        // total either, or the bar would stop one file short of full.
         let scan =
             scan_local_paths(&[tree.0.join("real.bin"), tree.0.join("gone.bin")]).await;
 

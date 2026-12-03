@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,6 @@ pub struct ConnectionProfile {
     pub color: Option<String>,
     #[serde(default)]
     pub favorite_paths: Vec<FavoritePath>,
-    /// The user owns this server and wants the app to offer to upgrade it.
     #[serde(default)]
     pub manage_updates: bool,
 }
@@ -86,7 +85,6 @@ pub struct ConnectionInput {
 }
 
 impl ConnectionProfile {
-    /// A fresh profile from editor input: never used, no favourite paths.
     pub fn new(id: Uuid, input: ConnectionInput) -> Self {
         Self {
             id,
@@ -104,7 +102,6 @@ impl ConnectionProfile {
         }
     }
 
-    /// Overwrites the editable fields; `id`, `last_used_at` and `favorite_paths` are kept.
     pub fn apply(&mut self, input: ConnectionInput) {
         self.name = input.name;
         self.host = input.host;
@@ -121,17 +118,10 @@ impl ConnectionProfile {
 pub struct ConnectionsStore {
     path: PathBuf,
     profiles: Vec<ConnectionProfile>,
-    // Set when the file on disk could neither be loaded nor moved aside: saving
-    // would destroy it, so every save fails with this reason instead.
     save_blocked: Option<String>,
 }
 
 impl ConnectionsStore {
-    /// Loads the store. A missing file is an empty list. A file that exists but
-    /// cannot be read or parsed is *moved aside* (`connections.json.corrupt-<unix
-    /// secs>`) before starting empty, so the next save cannot overwrite the only
-    /// copy of the user's connections. If even the move fails, saving is refused
-    /// for the rest of the run rather than clobbering the file.
     pub fn load(path: PathBuf) -> Self {
         let unusable = match fs::read_to_string(&path) {
             Ok(raw) => match serde_json::from_str(&raw) {
@@ -144,10 +134,8 @@ impl ConnectionsStore {
             Err(err) => format!("cannot be read: {err}"),
         };
 
-        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let mut backup = path.clone().into_os_string();
-        backup.push(format!(".corrupt-{secs}"));
-        let backup = PathBuf::from(backup);
+        // Moved aside so the next save cannot overwrite the only copy; if that fails, saving stays blocked.
+        let backup = corrupt_backup_path(&path);
         let save_blocked = match fs::rename(&path, &backup) {
             Ok(()) => {
                 eprintln!("{} {unusable}; moved it to {} and started empty", path.display(), backup.display());
@@ -161,18 +149,12 @@ impl ConnectionsStore {
         Self { path, profiles: Vec::new(), save_blocked }
     }
 
-    // Written to a sibling temp file and renamed over the original, so a crash or
-    // a full disk mid-write leaves the previous file intact instead of a truncated one.
     fn persist(&self) -> Result<(), StorageError> {
         if let Some(reason) = &self.save_blocked {
             return Err(StorageError::SaveBlocked(reason.clone()));
         }
         let json = serde_json::to_vec_pretty(&self.profiles)?;
-        let mut temp = self.path.clone().into_os_string();
-        temp.push(".tmp");
-        let temp = PathBuf::from(temp);
-        fs::write(&temp, json)?;
-        fs::rename(&temp, &self.path)?;
+        crash_safe_write(&self.path, json)?;
         Ok(())
     }
 
@@ -184,7 +166,6 @@ impl ConnectionsStore {
         self.profiles.iter().find(|p| &p.id == id).cloned()
     }
 
-    /// Finds the profile, applies `f`, persists, and returns the updated profile.
     pub fn update(
         &mut self,
         id: &Uuid,
@@ -197,7 +178,6 @@ impl ConnectionsStore {
         Ok(updated)
     }
 
-    /// Appends a fully built profile (its id must be new) and persists.
     pub fn insert(&mut self, profile: ConnectionProfile) -> Result<ConnectionProfile, StorageError> {
         self.profiles.push(profile.clone());
         self.persist()?;
@@ -248,6 +228,21 @@ impl ConnectionsStore {
     }
 }
 
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut backup = path.to_path_buf().into_os_string();
+    backup.push(format!(".corrupt-{secs}"));
+    PathBuf::from(backup)
+}
+
+fn crash_safe_write(path: &Path, contents: Vec<u8>) -> std::io::Result<()> {
+    let mut temp = path.to_path_buf().into_os_string();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    fs::write(&temp, contents)?;
+    fs::rename(&temp, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,8 +260,6 @@ mod tests {
         .unwrap()
     }
 
-    // A corrupt file used to load as an empty list, and the next save overwrote it:
-    // every saved connection silently gone.
     #[test]
     fn a_corrupt_file_is_moved_aside_not_overwritten() {
         let dir = scratch_dir();

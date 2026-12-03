@@ -25,10 +25,9 @@ pub fn save_connection(
 
     let saved = state.connections.lock().unwrap().save(uuid, input)?;
 
-    // If the username or auth type changed, the old credential entry no longer
-    // matches this profile and would otherwise be orphaned in Credential Manager.
     if let Some(previous) = previous {
-        if previous.username != saved.username || previous.auth_type != saved.auth_type {
+        let credential_key_changed = previous.username != saved.username || previous.auth_type != saved.auth_type;
+        if credential_key_changed {
             let _ = secrets::delete_secret(&saved.id.to_string(), &previous.username, previous.auth_type.into());
         }
     }
@@ -53,7 +52,6 @@ pub fn duplicate_connection(state: State<'_, AppState>, id: String) -> CommandRe
     let source = state.connections.lock().unwrap().get(&uuid).ok_or("connection not found")?;
     let clone = state.connections.lock().unwrap().duplicate(&uuid)?;
 
-    // Read under the id as the frontend sent it; the clone has the same username and auth type.
     if let Ok(Some(secret)) = secrets::get_secret(&id, &source.username, source.auth_type.into()) {
         let _ = secrets::set_profile_secret(&clone, &secret);
     }
@@ -120,7 +118,6 @@ pub fn import_connections(state: State<'_, AppState>, path: String) -> CommandRe
 
     let mut imported = Vec::with_capacity(file.connections.len());
     for entry in file.connections {
-        // A new connection carrying every exported field (favourite paths included), never used yet.
         let profile = ConnectionProfile { id: Uuid::new_v4(), last_used_at: None, ..entry.profile };
         let saved = state.connections.lock().unwrap().insert(profile)?;
         if let Some(secret) = entry.secret {

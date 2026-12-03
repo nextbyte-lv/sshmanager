@@ -58,23 +58,26 @@ pub fn close_session(state: State<'_, AppState>, session_id: String) -> CommandR
     Ok(())
 }
 
-// Tests connection details as typed in the editor, without persisting anything to the
-// connections store or Credential Manager. `id` is the existing connection's id (edit mode
-// only) — used solely to fall back to its already-saved secret when `secret` is left blank
-// (the "leave blank to keep" convention), never to look up or mutate stored connection fields.
 #[tauri::command]
 pub async fn test_connection(id: Option<String>, input: ConnectionInput, secret: Option<String>) -> CommandResult<()> {
     let profile = ConnectionProfile::new(Uuid::nil(), input);
 
     let secret = match secret {
-        Some(s) if !s.is_empty() => Some(s),
-        _ => match &id {
-            Some(id) => secrets::get_secret(id, &profile.username, profile.auth_type.into())?,
-            None => None,
-        },
+        Some(typed) if !typed.is_empty() => Some(typed),
+        _ => saved_secret_kept_by_leaving_blank(id.as_deref(), &profile)?,
     };
 
     let session = ssh::client::connect_and_auth(&profile, secret).await?;
     ssh::client::disconnect(&session).await;
     Ok(())
+}
+
+fn saved_secret_kept_by_leaving_blank(
+    editing_connection_id: Option<&str>,
+    profile: &ConnectionProfile,
+) -> Result<Option<String>, String> {
+    match editing_connection_id {
+        Some(id) => secrets::get_secret(id, &profile.username, profile.auth_type.into()),
+        None => Ok(None),
+    }
 }

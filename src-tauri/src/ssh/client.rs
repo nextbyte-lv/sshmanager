@@ -9,12 +9,10 @@ use super::SshError;
 
 pub struct Client;
 
-/// An authenticated connection, shared by the terminal and every extra channel
-/// (SFTP, exec) opened on it. Channel-opening methods take `&self`, so an `Arc`
-/// is enough; all `authenticate_*` calls happen before it is wrapped.
+const ACCEPT_ANY_HOST_KEY_UNTIL_A_KNOWN_HOSTS_STORE_EXISTS: bool = true;
+
 pub type SshHandle = Arc<client::Handle<Client>>;
 
-/// Polite close; failure is ignored because the connection is going away anyway.
 pub async fn disconnect(handle: &client::Handle<Client>) {
     let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
 }
@@ -26,8 +24,7 @@ impl client::Handler for Client {
         &mut self,
         _server_public_key: &russh::keys::ssh_key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        // Personal single-user tool: trust on first connect, no host-key store yet.
-        Ok(true)
+        Ok(ACCEPT_ANY_HOST_KEY_UNTIL_A_KNOWN_HOSTS_STORE_EXISTS)
     }
 }
 
