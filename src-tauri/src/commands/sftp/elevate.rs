@@ -103,22 +103,11 @@ pub(super) async fn elevated_write(
     local_path: &Path,
     remote_path: &str,
 ) -> Result<(), String> {
-    let session = get_sftp(state, session_id).await.map_err(|e| e.to_string())?;
-    let staged = format!("/tmp/.sshmanager-{}", Uuid::new_v4());
-    let total_bytes = tokio::fs::metadata(local_path).await.map_err(|e| e.to_string())?.len();
-    sftp::copy_to_remote(&session, local_path, &staged, total_bytes, &|_| {})
-        .await
-        .map_err(|e| format!("could not stage the file for a privileged write: {e}"))?;
-
-    let copied = run_with_sudo(state, session_id, &cp_args(&staged, remote_path)).await;
-
-    // The staging file belongs to the login user, so clearing it needs no privileges
-    // and must happen whether or not the copy went through.
-    if let Ok((ssh, _)) = state.session_ssh(session_id) {
-        let _ = ssh::exec::run(&ssh, &format!("rm -f -- {}", shell_quote(&staged)), None).await;
-    }
-
-    copied.map_err(|reason| sudo_failed(&format!("write {remote_path}"), reason))
+    sudo_put_via_staging(state, session_id, local_path, remote_path, &|_| {}).await.map_err(|e| match e {
+        StagedPut::Setup(e) => e.to_string(),
+        StagedPut::Stage(e) => format!("could not stage the file for a privileged write: {e}"),
+        StagedPut::Copy(reason) => sudo_failed(&format!("write {remote_path}"), reason),
+    })
 }
 
 // A directory the login user cannot create because it cannot write the parent —
