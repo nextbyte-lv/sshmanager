@@ -19,11 +19,10 @@
 use serde::Serialize;
 
 use super::client::SshHandle;
-use super::monitor::split_sections;
-use super::{exec, SshError};
+use super::collector::{self, Incomplete, Sections};
+use super::SshError;
 
-// `.replace("\r\n", "\n")` at the call site, for the same reason monitor.sh needs
-// it: a CRLF checkout would ship `\r` to a remote POSIX shell.
+// Sent and read back as described in `ssh/collector.rs`.
 const COLLECT_SCRIPT: &str = include_str!("dimms.sh");
 
 /// The privileged half, as a *command line* — the collector's stdin is spent on
@@ -88,34 +87,27 @@ impl RawModules {
 }
 
 pub async fn collect(ssh: &SshHandle) -> Result<RawModules, SshError> {
-    let script = COLLECT_SCRIPT.replace("\r\n", "\n");
-    let output = exec::run(ssh, "sh", Some(&script)).await?;
-    parse(&output.stdout).map_err(SshError::Collector)
+    let stdout = collector::run_script(ssh, COLLECT_SCRIPT).await?;
+    parse(&stdout).map_err(SshError::Collector)
 }
 
 pub fn parse(stdout: &str) -> Result<RawModules, String> {
-    let sections = split_sections(stdout);
-    if !sections.contains_key("end") {
-        return Err(if sections.is_empty() {
-            "the host produced no output; its login shell may run a forced command".into()
-        } else {
-            "the memory-module read was cut short before it finished".into()
-        });
-    }
-    Ok(RawModules {
-        edac: parse_edac(sections.get("edac").copied().unwrap_or("")),
-        dmi: decode_hex(sections.get("dmi").copied().unwrap_or("")),
-    })
+    let sections = Sections::parse(stdout);
+    sections.complete().map_err(|incomplete| match incomplete {
+        Incomplete::Empty => "the host produced no output; its login shell may run a forced command".to_string(),
+        Incomplete::Truncated => "the memory-module read was cut short before it finished".to_string(),
+    })?;
+    Ok(RawModules { edac: parse_edac(sections.get("edac")), dmi: decode_hex(sections.get("dmi")) })
 }
 
 /// Overlays an elevated re-read of the DMI table. Returns false if the output was
 /// cut short, in which case the caller keeps whatever the unprivileged pass found.
 pub fn merge_privileged(raw: &mut RawModules, stdout: &str) -> bool {
-    let sections = split_sections(stdout);
-    if !sections.contains_key("end") {
+    let sections = Sections::parse(stdout);
+    if sections.complete().is_err() {
         return false;
     }
-    if let Some(text) = sections.get("dmi") {
+    if let Some(text) = sections.opt("dmi") {
         raw.dmi = decode_hex(text);
     }
     true
@@ -362,8 +354,8 @@ fn decode_hex(text: &str) -> Vec<u8> {
 }
 
 // DSP0134 7.18.2. Only the families a running machine can actually have are
-// spelled out; the rest fall through to the numeric form, which is still more
-// useful than "Unknown" when a new generation ships before this list is updated.
+// spelled out; anything else, including a generation newer than this list, reads
+// "Unknown".
 fn memory_type(value: u8) -> &'static str {
     match value {
         0x03 => "DRAM",
@@ -695,9 +687,7 @@ mod tests {
     // shell, where single quotes do not protect these three (see lessons.md).
     #[test]
     fn the_privileged_fragment_survives_fish_and_csh() {
-        assert!(!PRIVILEGED_COMMAND.contains('\\'));
-        assert!(!PRIVILEGED_COMMAND.contains('!'));
-        assert!(!PRIVILEGED_COMMAND.contains('\n'));
+        crate::ssh::collector::assert_login_shell_safe(PRIVILEGED_COMMAND);
     }
 
     // The script is piped to a remote POSIX sh; a CRLF checkout would break every
