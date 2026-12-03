@@ -46,6 +46,36 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Zero context switching required from the user
 - Go fix failing CI tests without being told how
 
+### 7. **Write the Spec:** Every feature ends with a spec in `specs/` (see below)
+
+## Feature Specs (`specs/`)
+
+`specs/` is the record of what has been built, what is planned and what was removed or
+cancelled. Later agents read it before changing a feature, so built specs must match the code.
+
+- **Three parts:** built specs in `specs/NNN-*.md`, ideas and to-dos in `specs/ideas/`, and
+  "Removed / cancelled": cancelled ideas in `specs/removed/` (with the reason) plus built
+  features later removed or replaced by a rework (their `NNN` file stays, the index row moves).
+  Lifecycle rules and the idea template are in [specs/README.md](specs/README.md).
+- **When the user shares an idea or cancels one,** record it in `ideas/` or move it to
+  `removed/`, and update the matching index section.
+- **Before proposing a feature,** check "Removed / cancelled" so a cancelled idea or removed
+  feature is not suggested again without saying why it went.
+
+- **Before starting:** read [specs/README.md](specs/README.md) and every spec touching
+  the area you are about to change.
+- **Every feature gets its own new file:** `specs/NNN-kebab-name.md`, numbered after the
+  highest existing number (`002-oauth-login.md` follows `001-...`). Use the template in
+  `specs/README.md` and add a row to its index.
+- **Changing an existing feature:** write a new spec for the change and link the
+  earlier one under "Related specs". In the earlier spec, update only its status line
+  (for example "Extended by 004"). Its history stays as written.
+- **Bug fixes and refactors** that don't change behaviour need no spec. A fix that
+  changes documented behaviour updates the affected spec in place.
+- **The task is not done until the spec is written,** in the same change as the code.
+  It describes what was actually built, not what was planned. Spell out deviations
+  from the plan, known gaps and anything left unverified.
+
 ---
 
 ## Task Management
@@ -105,10 +135,10 @@ sockets, secrets, or filesystem access happen in the webview.
 
 **Session sharing (`src-tauri/src/state.rs`, `ssh/pty.rs`, `ssh/sftp.rs`):**
 each open terminal gets one `AppState.sessions` entry keyed by a generated
-session id. That entry holds both the PTY's command channel *and* an
+session id. That entry holds both the PTY's command channel _and_ an
 `Arc<russh::client::Handle<Client>>` to the underlying SSH connection. When a
 pane's SFTP browser panel is opened, it reuses that same `Arc` to open an
-*additional* channel on the *same* connection (no second TCP connection, no
+_additional_ channel on the _same_ connection (no second TCP connection, no
 second auth) — `AppState.sftp` lazily caches one `SftpSession` per session id
 the first time it's needed. This only works because `Handle`'s
 connection-opening methods take `&self` (verified by reading the `russh`
@@ -116,7 +146,7 @@ source, not assumed) — the one-time `authenticate_*` calls that need `&mut
 self` all happen before the handle is wrapped in `Arc`.
 
 **Frontend workspace model (`src/types/workspace.ts`, `src/lib/workspace.ts`,
-`src/components/Workspace.tsx`, `PaneLeaf.tsx`):** `App.tsx` owns `tabs` +
+`src/components/workspace/Workspace.tsx`, `PaneLeaf.tsx`):** `App.tsx` owns `tabs` +
 `activeTabId`. Each `Tab` holds its own independent `react-mosaic-component`
 tree (`Tab.layout`) plus a `panes` map from pane id to connection id;
 `lib/workspace.ts` has the pure `createTab`/`splitPane`/`removePane` tree
@@ -128,7 +158,8 @@ so it can hold hook state (`sftpOpen`, the terminal's `sessionId`) that a
 plain render-prop callback isn't allowed to.
 
 **Host monitor (`src-tauri/src/ssh/monitor.sh`, `ssh/monitor.rs`,
-`commands/monitor.rs`, `src/components/MonitorPanel.tsx`):** the per-pane task
+`commands/monitor.rs`, `src/components/monitor/MonitorPanel.tsx`,
+`src/hooks/useHostSample.ts`):** the per-pane task
 manager samples the host with **one** exec channel per poll on the session's
 existing connection. `monitor.sh` is a single POSIX collector emitting `@@name`
 sections and a final `@@end` sentinel; it is sent as channel **stdin** to a bare
@@ -138,12 +169,12 @@ Exit status is ignored (`cat` over `/proc/[0-9]*/stat` exits nonzero whenever a 
 vanished mid-read); the sentinel is the completeness check.
 
 Per-process network has no counter in `/proc` — and `/proc/<pid>/net/dev` is a
-trap, being per network *namespace*. It is joined from two halves of `ss`: the
-socket inode (`-e`) as the only key stable across polls, and tcp_info's byte
+trap, being per network _namespace_. It is joined from two halves of `ss`: the
+socket inode (`-e`) as the only key stable across polls, and tcp*info's byte
 counters (`-i`), summed onto the pid from `-p`. Attributing another user's socket,
 and reading another user's `/proc/<pid>/exe`, both need root, so both sit behind
 one opt-in `elevated` flag on `monitor_sample`, which re-runs just those two
-lookups under sudo. That fragment has to travel as a *command line* — stdin is
+lookups under sudo. That fragment has to travel as a \_command line* — stdin is
 already carrying the sudo password — so `monitor::PRIVILEGED_COMMAND` is kept free
 of backslashes, `!` and newlines, the three things single-quoting does not survive
 under fish and csh.
@@ -152,7 +183,7 @@ Every interesting figure is a **counter delta**, so `AppState.monitor` keeps the
 previous `RawSample` per session id behind an `Arc<tokio::sync::Mutex<..>>` (async,
 because it is held across the collection await) and `monitor::diff` subtracts. That
 cache must be invalidated everywhere `AppState.sftp` is — `close_session` plus
-*both* reconnect branches in `ssh/pty.rs` — or the first sample after a host reboot
+_both_ reconnect branches in `ssh/pty.rs` — or the first sample after a host reboot
 subtracts large old counters from small new ones. The frontend polls with a chained
 `setTimeout` after the await (never `setInterval`) and skips the poll when
 `offsetParent` is null, which is exactly when its tab is hidden. All the /proc
@@ -168,6 +199,7 @@ crate, keyed `sshmanager:<connection-id>:password|passphrase`.
 
 **Windows-specific build/runtime traps** (full detail + fixes in
 `tasks/lessons.md`):
+
 - `russh`'s default crypto backend (`aws-lc-rs`) needs NASM to build on
   Windows; this project uses the `ring` feature instead.
 - `russh-keys` is a separate, version-incompatible crate — russh 0.62+ has
@@ -192,5 +224,5 @@ styling and behavior (focus rings, disabled states, dark theme) consistent
 and in one place instead of copy-pasted across dialogs. Raw tags are fine for
 plain structural/layout elements (`div`, `span`, `p`) and for a one-off hit
 target whose look is fully custom (e.g. a plain-text clickable row) — the
-rule is about not re-implementing a *control*'s look and behavior inline, not
+rule is about not re-implementing a _control_'s look and behavior inline, not
 banning HTML tags outright.
