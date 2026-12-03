@@ -106,9 +106,12 @@ export function ConnectionEditorDialog({
   }, [open, connection]);
 
   async function handleBrowseKey() {
-    const path = await openFileDialog({ multiple: false, title: "Select private key file" });
-    if (typeof path === "string") {
-      setField("keyPath", path);
+    // A picker that fails to open rejects; uncaught, the click would just do nothing.
+    try {
+      const path = await openFileDialog({ multiple: false, title: "Select private key file" });
+      if (typeof path === "string") setField("keyPath", path);
+    } catch (err) {
+      setError(`Could not open the file picker: ${String(err)}`);
     }
   }
 

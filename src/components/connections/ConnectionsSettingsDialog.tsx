@@ -49,10 +49,17 @@ export function ConnectionsSettingsDialog({
   }
 
   async function handleImportClick() {
-    const path = await openFileDialog({
-      multiple: false,
-      filters: [{ name: "JSON", extensions: ["json"] }],
-    });
+    // A picker that fails to open rejects; uncaught, the click would just do nothing.
+    let path: string | null;
+    try {
+      path = await openFileDialog({
+        multiple: false,
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+    } catch (err) {
+      toast.error("Could not open the file picker", { description: String(err) });
+      return;
+    }
     if (typeof path !== "string") return;
     try {
       const imported = await importConnections(path);

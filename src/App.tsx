@@ -80,25 +80,32 @@ function App() {
     setActiveTabId(tab.id);
   }
 
+  // Both go through the functional form: several panes can close in one tick
+  // (each terminal's `closed` event removes its own pane), and computing the
+  // next list from this render's `tabs` let the later update overwrite the
+  // earlier one.
   function closeTab(tabId: string) {
-    const next = tabs.filter((t) => t.id !== tabId);
-    setTabs(next);
-    if (activeTabId === tabId) {
-      setActiveTabId(next.length ? next[next.length - 1].id : null);
-    }
+    setTabs((prev) => prev.filter((t) => t.id !== tabId));
   }
 
   function updateTab(tabId: string, updater: (tab: Tab) => Tab | null) {
-    const next = tabs.flatMap((t) => {
-      if (t.id !== tabId) return [t];
-      const updated = updater(t);
-      return updated ? [updated] : [];
-    });
-    setTabs(next);
-    if (next.length !== tabs.length && activeTabId === tabId) {
-      setActiveTabId(next.length ? next[next.length - 1].id : null);
-    }
+    setTabs((prev) =>
+      prev.flatMap((t) => {
+        if (t.id !== tabId) return [t];
+        const updated = updater(t);
+        return updated ? [updated] : [];
+      }),
+    );
   }
+
+  // When the active tab goes away, the last remaining one takes over. Derived on
+  // each render rather than set alongside the removal, so it can never disagree
+  // with the tab list.
+  const shownTabId = tabs.some((t) => t.id === activeTabId)
+    ? activeTabId
+    : tabs.length
+      ? tabs[tabs.length - 1].id
+      : null;
 
   return (
     <main className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -133,7 +140,7 @@ function App() {
 
       <Workspace
         tabs={tabs}
-        activeTabId={activeTabId}
+        activeTabId={shownTabId}
         connections={connections}
         onActivateTab={setActiveTabId}
         onCloseTab={closeTab}

@@ -767,7 +767,7 @@ bugs fixed in a separate commit.
 - [x] `MonitorPanel` split: `useHostSample` (poll loop + history), `useFlashPids`, `MonitorToolbar`
 - [x] `ConnectionEditorDialog`: `ColorSwatchPicker`, `Field`, `setField` helper
 - [x] README / CLAUDE.md paths updated
-- [ ] Separate commit: `App.updateTab`/`closeTab` stale `tabs` closure; uncaught file-picker rejections in import and key browse
+- [x] Separate commit: `App.updateTab`/`closeTab` stale `tabs` closure; uncaught file-picker rejections in import and key browse
 
 ## Review
 
