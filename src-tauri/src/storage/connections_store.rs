@@ -83,6 +83,39 @@ pub struct ConnectionInput {
     pub manage_updates: bool,
 }
 
+impl ConnectionProfile {
+    /// A fresh profile from editor input: never used, no favourite paths.
+    pub fn new(id: Uuid, input: ConnectionInput) -> Self {
+        Self {
+            id,
+            name: input.name,
+            host: input.host,
+            port: input.port,
+            username: input.username,
+            auth_type: input.auth_type,
+            key_path: input.key_path,
+            tags: input.tags,
+            last_used_at: None,
+            color: input.color,
+            favorite_paths: Vec::new(),
+            manage_updates: input.manage_updates,
+        }
+    }
+
+    /// Overwrites the editable fields; `id`, `last_used_at` and `favorite_paths` are kept.
+    pub fn apply(&mut self, input: ConnectionInput) {
+        self.name = input.name;
+        self.host = input.host;
+        self.port = input.port;
+        self.username = input.username;
+        self.auth_type = input.auth_type;
+        self.key_path = input.key_path;
+        self.tags = input.tags;
+        self.color = input.color;
+        self.manage_updates = input.manage_updates;
+    }
+}
+
 pub struct ConnectionsStore {
     path: PathBuf,
     profiles: Vec<ConnectionProfile>,
@@ -114,42 +147,31 @@ impl ConnectionsStore {
         self.profiles.iter().find(|p| &p.id == id).cloned()
     }
 
-    pub fn save(&mut self, id: Option<Uuid>, input: ConnectionInput) -> Result<ConnectionProfile, StorageError> {
-        let profile = match id {
-            Some(id) => {
-                let existing = self.profiles.iter_mut().find(|p| p.id == id).ok_or(StorageError::NotFound)?;
-                existing.name = input.name;
-                existing.host = input.host;
-                existing.port = input.port;
-                existing.username = input.username;
-                existing.auth_type = input.auth_type;
-                existing.key_path = input.key_path;
-                existing.tags = input.tags;
-                existing.color = input.color;
-                existing.manage_updates = input.manage_updates;
-                existing.clone()
-            }
-            None => {
-                let profile = ConnectionProfile {
-                    id: Uuid::new_v4(),
-                    name: input.name,
-                    host: input.host,
-                    port: input.port,
-                    username: input.username,
-                    auth_type: input.auth_type,
-                    key_path: input.key_path,
-                    tags: input.tags,
-                    last_used_at: None,
-                    color: input.color,
-                    favorite_paths: Vec::new(),
-                    manage_updates: input.manage_updates,
-                };
-                self.profiles.push(profile.clone());
-                profile
-            }
-        };
+    /// Finds the profile, applies `f`, persists, and returns the updated profile.
+    pub fn update(
+        &mut self,
+        id: &Uuid,
+        f: impl FnOnce(&mut ConnectionProfile),
+    ) -> Result<ConnectionProfile, StorageError> {
+        let profile = self.profiles.iter_mut().find(|p| &p.id == id).ok_or(StorageError::NotFound)?;
+        f(profile);
+        let updated = profile.clone();
+        self.persist()?;
+        Ok(updated)
+    }
+
+    /// Appends a fully built profile (its id must be new) and persists.
+    pub fn insert(&mut self, profile: ConnectionProfile) -> Result<ConnectionProfile, StorageError> {
+        self.profiles.push(profile.clone());
         self.persist()?;
         Ok(profile)
+    }
+
+    pub fn save(&mut self, id: Option<Uuid>, input: ConnectionInput) -> Result<ConnectionProfile, StorageError> {
+        match id {
+            Some(id) => self.update(&id, |existing| existing.apply(input)),
+            None => self.insert(ConnectionProfile::new(Uuid::new_v4(), input)),
+        }
     }
 
     pub fn delete(&mut self, id: &Uuid) -> Result<(), StorageError> {
@@ -169,9 +191,7 @@ impl ConnectionsStore {
             last_used_at: None,
             ..source
         };
-        self.profiles.push(clone.clone());
-        self.persist()?;
-        Ok(clone)
+        self.insert(clone)
     }
 
     pub fn touch_last_used(&mut self, id: &Uuid) {
@@ -183,26 +203,10 @@ impl ConnectionsStore {
     }
 
     pub fn add_favorite_path(&mut self, id: &Uuid, label: String, path: String) -> Result<ConnectionProfile, StorageError> {
-        let profile = self.profiles.iter_mut().find(|p| &p.id == id).ok_or(StorageError::NotFound)?;
-        profile.favorite_paths.push(FavoritePath { id: Uuid::new_v4(), label, path });
-        let updated = profile.clone();
-        self.persist()?;
-        Ok(updated)
+        self.update(id, |profile| profile.favorite_paths.push(FavoritePath { id: Uuid::new_v4(), label, path }))
     }
 
     pub fn remove_favorite_path(&mut self, id: &Uuid, favorite_id: &Uuid) -> Result<ConnectionProfile, StorageError> {
-        let profile = self.profiles.iter_mut().find(|p| &p.id == id).ok_or(StorageError::NotFound)?;
-        profile.favorite_paths.retain(|f| &f.id != favorite_id);
-        let updated = profile.clone();
-        self.persist()?;
-        Ok(updated)
-    }
-
-    pub fn set_favorite_paths(&mut self, id: &Uuid, favorite_paths: Vec<FavoritePath>) -> Result<ConnectionProfile, StorageError> {
-        let profile = self.profiles.iter_mut().find(|p| &p.id == id).ok_or(StorageError::NotFound)?;
-        profile.favorite_paths = favorite_paths;
-        let updated = profile.clone();
-        self.persist()?;
-        Ok(updated)
+        self.update(id, |profile| profile.favorite_paths.retain(|f| &f.id != favorite_id))
     }
 }

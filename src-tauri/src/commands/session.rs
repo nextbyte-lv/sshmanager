@@ -8,7 +8,7 @@ use crate::ssh::{self};
 use crate::state::{AppState, SessionHandle};
 use crate::storage::{ConnectionInput, ConnectionProfile};
 
-use super::{parse_id, secret_kind_for};
+use super::{parse_id, CommandResult};
 
 #[tauri::command]
 pub async fn open_session(
@@ -18,19 +18,17 @@ pub async fn open_session(
     cols: u16,
     rows: u16,
     on_event: Channel<TerminalEvent>,
-) -> Result<String, String> {
+) -> CommandResult<String> {
     let uuid = parse_id(&id)?;
     let profile = {
         let store = state.connections.lock().unwrap();
-        store.get(&uuid).ok_or_else(|| "connection not found".to_string())?
+        store.get(&uuid).ok_or("connection not found")?
     };
 
-    let secret = secrets::get_secret(&id, &profile.username, secret_kind_for(profile.auth_type))?;
+    let secret = secrets::get_secret(&id, &profile.username, profile.auth_type.into())?;
 
     let session_id = Uuid::new_v4().to_string();
-    let (cmd_tx, ssh) = ssh::pty::open(app, session_id.clone(), profile, secret, cols, rows, on_event)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (cmd_tx, ssh) = ssh::pty::open(app, session_id.clone(), profile, secret, cols, rows, on_event).await?;
 
     state
         .sessions
@@ -43,17 +41,17 @@ pub async fn open_session(
 }
 
 #[tauri::command]
-pub fn send_input(state: State<'_, AppState>, session_id: String, data: String) -> Result<(), String> {
-    state.send(&session_id, SessionCommand::Write(data.into_bytes()))
+pub fn send_input(state: State<'_, AppState>, session_id: String, data: String) -> CommandResult<()> {
+    Ok(state.send(&session_id, SessionCommand::Write(data.into_bytes()))?)
 }
 
 #[tauri::command]
-pub fn resize_session(state: State<'_, AppState>, session_id: String, cols: u16, rows: u16) -> Result<(), String> {
-    state.send(&session_id, SessionCommand::Resize { cols, rows })
+pub fn resize_session(state: State<'_, AppState>, session_id: String, cols: u16, rows: u16) -> CommandResult<()> {
+    Ok(state.send(&session_id, SessionCommand::Resize { cols, rows })?)
 }
 
 #[tauri::command]
-pub fn close_session(state: State<'_, AppState>, session_id: String) -> Result<(), String> {
+pub fn close_session(state: State<'_, AppState>, session_id: String) -> CommandResult<()> {
     if let Some(session) = state.sessions.lock().unwrap().remove(&session_id) {
         let _ = session.cmd_tx.send(SessionCommand::Close);
     }
@@ -67,31 +65,18 @@ pub fn close_session(state: State<'_, AppState>, session_id: String) -> Result<(
 // only) — used solely to fall back to its already-saved secret when `secret` is left blank
 // (the "leave blank to keep" convention), never to look up or mutate stored connection fields.
 #[tauri::command]
-pub async fn test_connection(id: Option<String>, input: ConnectionInput, secret: Option<String>) -> Result<(), String> {
-    let profile = ConnectionProfile {
-        id: Uuid::nil(),
-        name: input.name,
-        host: input.host,
-        port: input.port,
-        username: input.username,
-        auth_type: input.auth_type,
-        key_path: input.key_path,
-        tags: input.tags,
-        last_used_at: None,
-        color: input.color,
-        favorite_paths: Vec::new(),
-        manage_updates: input.manage_updates,
-    };
+pub async fn test_connection(id: Option<String>, input: ConnectionInput, secret: Option<String>) -> CommandResult<()> {
+    let profile = ConnectionProfile::new(Uuid::nil(), input);
 
     let secret = match secret {
         Some(s) if !s.is_empty() => Some(s),
         _ => match &id {
-            Some(id) => secrets::get_secret(id, &profile.username, secret_kind_for(profile.auth_type))?,
+            Some(id) => secrets::get_secret(id, &profile.username, profile.auth_type.into())?,
             None => None,
         },
     };
 
-    let session = ssh::client::connect_and_auth(&profile, secret).await.map_err(|e| e.to_string())?;
+    let session = ssh::client::connect_and_auth(&profile, secret).await?;
     ssh::client::disconnect(&session).await;
     Ok(())
 }
