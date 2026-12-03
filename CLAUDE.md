@@ -136,7 +136,7 @@ sockets, secrets, or filesystem access happen in the webview.
 **Session sharing (`src-tauri/src/state.rs`, `ssh/pty.rs`, `ssh/sftp.rs`):**
 each open terminal gets one `AppState.sessions` entry keyed by a generated
 session id. That entry holds both the PTY's command channel _and_ an
-`Arc<russh::client::Handle<Client>>` to the underlying SSH connection. When a
+`SshHandle` (`ssh/client.rs`: `Arc<russh::client::Handle<Client>>`) to the underlying SSH connection. When a
 pane's SFTP browser panel is opened, it reuses that same `Arc` to open an
 _additional_ channel on the _same_ connection (no second TCP connection, no
 second auth) — `AppState.sftp` lazily caches one `SftpSession` per session id
@@ -144,6 +144,17 @@ the first time it's needed. This only works because `Handle`'s
 connection-opening methods take `&self` (verified by reading the `russh`
 source, not assumed) — the one-time `authenticate_*` calls that need `&mut
 self` all happen before the handle is wrapped in `Arc`.
+
+**Backend command layer (`src-tauri/src/commands/`):** every `#[tauri::command]`
+returns `CommandResult<T>` (`commands/error.rs`); `CommandError` serialises as its
+plain message, so the frontend still receives a string. Look a session up with
+`AppState::session_ssh` / `AppState::send`, not by locking `sessions` by hand.
+Anything run under sudo goes through `commands/remote.rs` (`run_with_sudo(_output)`,
+`sudo_credentials`); quoting (`shell_quote`) and `last_error_line` live in
+`ssh/exec.rs`. The SFTP commands are split into `commands/sftp/` (`mod.rs` plain
+operations, `edit.rs` open-in-local-editor + file watching, `elevate.rs` sudo
+fallbacks and /tmp staging); exec-based host queries (`du`, `getent`) are in
+`ssh/hostinfo.rs`.
 
 **Frontend workspace model (`src/types/workspace.ts`, `src/lib/workspace.ts`,
 `src/components/workspace/Workspace.tsx`, `PaneLeaf.tsx`):** `App.tsx` owns `tabs` +
@@ -157,8 +168,8 @@ real component (not inlined in `Mosaic`'s `renderTile` callback) specifically
 so it can hold hook state (`sftpOpen`, the terminal's `sessionId`) that a
 plain render-prop callback isn't allowed to.
 
-**Host monitor (`src-tauri/src/ssh/monitor.sh`, `ssh/monitor.rs`,
-`commands/monitor.rs`, `src/components/monitor/MonitorPanel.tsx`,
+**Host monitor (`src-tauri/src/ssh/monitor.sh`, `ssh/monitor/` (`raw.rs` parsers,
+`snapshot.rs` diff, `ports.rs`), `ssh/collector.rs`, `commands/monitor.rs`, `src/components/monitor/MonitorPanel.tsx`,
 `src/hooks/useHostSample.ts`):** the per-pane task
 manager samples the host with **one** exec channel per poll on the session's
 existing connection. `monitor.sh` is a single POSIX collector emitting `@@name`
@@ -166,7 +177,9 @@ sections and a final `@@end` sentinel; it is sent as channel **stdin** to a bare
 `sh`, never as `sh -c '<script>'`, because the login shell may be fish or csh and
 both reinterpret characters inside single quotes that the script's awk depends on.
 Exit status is ignored (`cat` over `/proc/[0-9]*/stat` exits nonzero whenever a pid
-vanished mid-read); the sentinel is the completeness check.
+vanished mid-read); the sentinel is the completeness check. `ssh/collector.rs`
+(`run_script`, `Sections`) holds these rules once for every collector script — the
+monitor, `dimms.sh` and `updates.sh`.
 
 Per-process network has no counter in `/proc` — and `/proc/<pid>/net/dev` is a
 trap, being per network _namespace_. It is joined from two halves of `ss`: the
@@ -177,13 +190,13 @@ one opt-in `elevated` flag on `monitor_sample`, which re-runs just those two
 lookups under sudo. That fragment has to travel as a \_command line* — stdin is
 already carrying the sudo password — so `monitor::PRIVILEGED_COMMAND` is kept free
 of backslashes, `!` and newlines, the three things single-quoting does not survive
-under fish and csh.
+under fish and csh (a test, `assert_login_shell_safe`, checks every such string).
 
 Every interesting figure is a **counter delta**, so `AppState.monitor` keeps the
 previous `RawSample` per session id behind an `Arc<tokio::sync::Mutex<..>>` (async,
 because it is held across the collection await) and `monitor::diff` subtracts. That
-cache must be invalidated everywhere `AppState.sftp` is — `close_session` plus
-_both_ reconnect branches in `ssh/pty.rs` — or the first sample after a host reboot
+cache is dropped together with `AppState.sftp` by `AppState::drop_session_caches`,
+which must run in `close_session` plus _both_ reconnect branches in `ssh/pty.rs` — or the first sample after a host reboot
 subtracts large old counters from small new ones. The frontend polls with a chained
 `setTimeout` after the await (never `setInterval`) and skips the poll when
 `offsetParent` is null, which is exactly when its tab is hidden. All the /proc

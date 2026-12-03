@@ -108,7 +108,7 @@ pub fn export_connections(
         .collect();
 
     let file = ConnectionsExportFile { version: 1, connections };
-    let json = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec_pretty(&file)?;
     fs::write(&path, json)?;
     Ok(())
 }
@@ -116,7 +116,7 @@ pub fn export_connections(
 #[tauri::command]
 pub fn import_connections(state: State<'_, AppState>, path: String) -> CommandResult<Vec<ConnectionProfile>> {
     let raw = fs::read_to_string(&path)?;
-    let file: ConnectionsExportFile = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let file: ConnectionsExportFile = serde_json::from_str(&raw)?;
 
     let mut imported = Vec::with_capacity(file.connections.len());
     for entry in file.connections {

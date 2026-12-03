@@ -7,7 +7,7 @@ use tauri::State;
 use crate::ssh::client::SshHandle;
 use crate::ssh::dimms::{self, MemoryInventory};
 use crate::ssh::monitor::{self, ListeningSocket, RawSample, Snapshot};
-use crate::ssh::{self};
+use crate::ssh;
 use crate::state::{AppState, MonitorState};
 
 use super::remote::{last_error_line, run_with_sudo, run_with_sudo_output, shell_quote};

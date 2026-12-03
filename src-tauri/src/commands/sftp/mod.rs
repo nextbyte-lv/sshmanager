@@ -1,11 +1,10 @@
 // The SFTP browser's commands. The plain operations live here; `edit` handles
 // files opened in a local application, `elevate` the sudo fallbacks for what the
-// server refuses, and `hostinfo` the exec-based host queries (folder sizes,
-// account names).
+// server refuses. The exec-based host queries (folder sizes, account names) are
+// in `ssh::hostinfo`.
 
 pub mod edit;
 mod elevate;
-mod hostinfo;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +18,7 @@ use crate::ssh::sftp::{self, LocalScan, SftpEntry, UploadEvent};
 use crate::state::AppState;
 
 use elevate::{elevated_chmod, elevated_chown, elevated_delete, elevated_mkdir, elevated_put, sudo_if_denied};
-use hostinfo::{DirSize, OwnerNames};
+use crate::ssh::hostinfo::{self, DirSize, OwnerNames};
 
 pub use edit::handle_fs_events;
 
@@ -79,7 +78,7 @@ pub async fn sftp_dir_sizes(
         return Ok(Vec::new());
     }
     let (ssh, _) = state.session_ssh(&session_id)?;
-    hostinfo::dir_sizes(&ssh, &paths).await
+    Ok(hostinfo::dir_sizes(&ssh, &paths).await?)
 }
 
 #[tauri::command]

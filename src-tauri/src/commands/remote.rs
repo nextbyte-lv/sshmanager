@@ -1,26 +1,15 @@
-// Helpers shared by every command that runs something on the host over an exec
-// channel: quoting, reading a refusal out of stderr, and running under sudo with
-// the connection's saved password.
+// Helpers shared by every command that runs something on the host under sudo with
+// the connection's saved password. Quoting and reading a refusal out of stderr live
+// in `ssh::exec` and are re-exported here for the command layer.
 
 use uuid::Uuid;
 
 use crate::secrets::{self, SecretKind};
 use crate::ssh;
+
+pub(crate) use crate::ssh::exec::{last_error_line, shell_quote};
 use crate::state::AppState;
 use crate::storage::AuthType;
-
-// Quotes a value for POSIX sh: inside single quotes everything is literal, and an
-// embedded quote is closed, escaped and reopened.
-pub(crate) fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r"'\''"))
-}
-
-// The last non-empty stderr line. Both a refusal from `sudo` and a shell's reason
-// for never running a command at all (`du: not found`) end up there, and later
-// lines are the specific ones — earlier output is usually context leading up to it.
-pub(crate) fn last_error_line(stderr: &str) -> Option<&str> {
-    stderr.lines().map(str::trim).rfind(|line| !line.is_empty())
-}
 
 // The connection's login name and saved SSH password, to be reused for sudo.
 // Key-based connections only have a key passphrase stored, which is not a login
@@ -72,20 +61,4 @@ pub(crate) async fn run_with_sudo(state: &AppState, session_id: &str, args: &str
         return Err(last_error_line(&output.stderr).unwrap_or("sudo refused the operation").to_string());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::shell_quote;
-
-    // The remote path comes from the server's own directory listing, so it can hold
-    // anything a filename may hold — it must never be able to end the quoted string
-    // and start a new command.
-    #[test]
-    fn quotes_paths_hostile_to_a_shell() {
-        assert_eq!(shell_quote("/usr/local/bin/x.sh"), "'/usr/local/bin/x.sh'");
-        assert_eq!(shell_quote("/srv/my scripts/x.sh"), "'/srv/my scripts/x.sh'");
-        assert_eq!(shell_quote("/tmp/$(id).sh"), "'/tmp/$(id).sh'");
-        assert_eq!(shell_quote("/tmp/a'; rm -rf /; '.sh"), r"'/tmp/a'\''; rm -rf /; '\''.sh'");
-    }
 }

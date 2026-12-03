@@ -1,18 +1,14 @@
 // Facts about the host that SFTP itself cannot answer — recursive directory sizes
 // and the names behind numeric uids/gids — read with one-off commands over exec
 // channels on the session's existing connection.
-//
-// Exec-level code that would sit in `ssh/` but for its use of `shell_quote` and
-// `last_error_line`, which live in `commands::remote`.
 
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
-use crate::commands::remote::{last_error_line, shell_quote};
-use crate::commands::CommandResult;
-use crate::ssh::client::SshHandle;
-use crate::ssh::exec;
+use super::client::SshHandle;
+use super::exec::{self, last_error_line, shell_quote};
+use super::SshError;
 
 // The recursive size of one directory. SFTP itself has no such attribute — a
 // directory's `size` in a listing is its own inode's size — so this is summed on
@@ -48,7 +44,7 @@ pub struct OwnerNames {
 // POSIX `-k` and its 1024-byte blocks. Emptiness of stdout picks the fallback, not
 // the exit status: a run that merely hit an unreadable subdirectory also exits
 // nonzero, yet still prints usable totals.
-pub(super) async fn dir_sizes(ssh: &SshHandle, paths: &[String]) -> CommandResult<Vec<DirSize>> {
+pub async fn dir_sizes(ssh: &SshHandle, paths: &[String]) -> Result<Vec<DirSize>, SshError> {
     let apparent = exec::run(ssh, &du_command(paths, true), None).await?;
     if !apparent.stdout.trim().is_empty() {
         return Ok(parse_du(&apparent.stdout, &apparent.stderr, 1, paths));
@@ -59,16 +55,18 @@ pub(super) async fn dir_sizes(ssh: &SshHandle, paths: &[String]) -> CommandResul
         return Ok(parse_du(&blocks.stdout, &blocks.stderr, 1024, paths));
     }
 
-    Err(last_error_line(&blocks.stderr)
-        .or_else(|| last_error_line(&apparent.stderr))
-        .unwrap_or("the server reported no folder sizes")
-        .into())
+    Err(SshError::Collector(
+        last_error_line(&blocks.stderr)
+            .or_else(|| last_error_line(&apparent.stderr))
+            .unwrap_or("the server reported no folder sizes")
+            .to_string(),
+    ))
 }
 
 // The host's users and groups. Never fails: names are a convenience over the ids
 // the listing already has, so a host that won't say (no `getent`, an unreadable
 // `/etc/passwd`) just yields empty lists.
-pub(super) async fn owner_names(ssh: &SshHandle) -> OwnerNames {
+pub async fn owner_names(ssh: &SshHandle) -> OwnerNames {
     OwnerNames { users: account_db(ssh, "passwd").await, groups: account_db(ssh, "group").await }
 }
 

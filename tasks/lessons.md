@@ -448,7 +448,7 @@ it.
 
 ## A GUI-less way to test a remote-host feature: WSL is a real Linux host
 
-The monitor's collector script and every parser in `ssh/monitor.rs` were verified
+The monitor's collector script and every parser in `ssh/monitor/` (then `ssh/monitor.rs`) were verified
 without a server and without launching the app, by piping `monitor.sh` into
 `wsl.exe -d Debian -- sh` and reading what came back. That is a genuine Linux
 `/proc`, `ps`, `df` and `ss`, and it caught three real defects that no amount of
@@ -544,7 +544,7 @@ login-shell hazards come back with it.
 
 **Rule:** keep the privileged fragment small enough to audit, and keep it free of
 the three things single-quoting does not protect under fish and csh — backslashes,
-a bare `!`, and newlines. `monitor.rs`'s `PRIVILEGED_COMMAND` is one line of plain
+a bare `!`, and newlines. `ssh/monitor/mod.rs`'s `PRIVILEGED_COMMAND` is one line of plain
 words for that reason, with a unit-adjacent check in the verification script
 asserting those characters never appear. Anything needing an awk program stays in
 the stdin script and gets its output parsed into the same shape, so one parser
@@ -648,7 +648,7 @@ The shell's echo of the command line still has the literal `%u`, so it cannot
 false-match. The autofill fires once and disarms after 60 s, so a wrong
 password is never retried.
 
-**Rule:** before shipping anything that runs sudo, check `commands/sftp.rs`'s
-`sudo_password` and use it. Never send a password into a PTY without matching a
+**Rule:** before shipping anything that runs sudo, check `commands/remote.rs`'s
+`sudo_credentials` / `sudo_password` and use them. Never send a password into a PTY without matching a
 prompt that only sudo itself can produce.
 

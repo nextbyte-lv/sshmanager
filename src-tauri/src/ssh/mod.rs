@@ -2,6 +2,7 @@ pub mod client;
 pub mod collector;
 pub mod dimms;
 pub mod exec;
+pub mod hostinfo;
 pub mod monitor;
 pub mod pty;
 pub mod sftp;

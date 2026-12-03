@@ -513,7 +513,7 @@ mod scan_tests {
         tree.file("sub/deeper/two.bin", 30);
         std::fs::create_dir_all(tree.0.join("sub/empty")).unwrap();
 
-        let scan = scan_local_paths(&[tree.0.clone()]).await;
+        let scan = scan_local_paths(std::slice::from_ref(&tree.0)).await;
 
         // Four directories were walked (root, sub, deeper, empty) and none of them
         // counts: the denominator has to match the files `upload_path` transfers,
