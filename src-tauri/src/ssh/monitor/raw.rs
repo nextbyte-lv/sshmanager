@@ -303,8 +303,8 @@ pub(super) fn parse_ps(text: &str) -> HashMap<u32, (String, String)> {
         let starts_with_a_pid = !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit());
 
         if !starts_with_a_pid {
-            let newline_inside_previous_args = last.and_then(|pid| rows.get_mut(&pid));
-            if let Some(row) = newline_inside_previous_args {
+            let previous_row = last.and_then(|pid| rows.get_mut(&pid));
+            if let Some(row) = previous_row {
                 row.1.push(' ');
                 row.1.push_str(line.trim());
             }

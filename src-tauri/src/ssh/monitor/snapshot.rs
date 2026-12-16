@@ -8,7 +8,7 @@ use super::raw::{CpuTimes, RawSample};
 // Fixed by the kernel, whatever the device's real logical or physical block size.
 const DISKSTATS_SECTOR_BYTES: u64 = 512;
 
-const FS_TYPES_WITHOUT_A_USAGE_BAR: &[&str] = &[
+const EXCLUDED_FS_TYPES: &[&str] = &[
     "autofs", "binfmt_misc", "bpf", "cgroup", "cgroup2", "configfs", "debugfs", "devpts",
     "devtmpfs", "efivarfs", "fusectl", "hugetlbfs", "mqueue", "nsfs", "overlay", "proc",
     "pstore", "ramfs", "rootfs", "securityfs", "selinuxfs", "squashfs", "sysfs", "tmpfs",
@@ -306,7 +306,7 @@ fn filesystems(sample: &RawSample) -> Vec<Filesystem> {
     let mut out = Vec::new();
     for fs in &sample.filesystems {
         let fs_type = types.get(fs.mount.as_str()).copied().unwrap_or("");
-        if fs.total_kb == 0 || FS_TYPES_WITHOUT_A_USAGE_BAR.contains(&fs_type) {
+        if fs.total_kb == 0 || EXCLUDED_FS_TYPES.contains(&fs_type) {
             continue;
         }
         let bind_mounts_share_this = (fs.device.clone(), fs.total_kb, fs.used_kb);

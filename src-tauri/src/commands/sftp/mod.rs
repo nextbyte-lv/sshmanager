@@ -134,8 +134,8 @@ pub async fn sftp_set_mode(
     mode: u32,
     recursive: bool,
 ) -> CommandResult<()> {
-    let carries_file_type_bits = mode & !sftp::MODE_BITS != 0;
-    if carries_file_type_bits {
+    let has_bits_outside_permissions = mode & !sftp::MODE_BITS != 0;
+    if has_bits_outside_permissions {
         return Err(format!("{mode:o} is not a valid file mode").into());
     }
     if recursive {

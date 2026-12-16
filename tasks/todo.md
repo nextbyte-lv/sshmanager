@@ -838,3 +838,30 @@ Baseline before starting: `cargo check` clean, 59 tests pass.
 - Not done on purpose: shared remote tree walker, splitting `pty::open`'s reconnect loop, merging the `users:((` parsers. The plain-SFTP `sftp_delete` still has no filesystem-root guard (only the sudo retry does).
 - **Not verified live**: no run against a real host. Still to try in `npm run tauri dev`: connect + reconnect, SFTP upload/delete/chmod/chown incl. sudo fallback, edit-in-local-editor sync, monitor with elevation on, kill, ports, memory modules, update status/run, connection import/export.
 - No spec written: refactor and bug fixes, no documented behaviour changed (and `specs/` does not exist yet).
+
+---
+
+# Self-documenting backend: remove comments (2026-12-03)
+
+Rule applied (CLAUDE.md "Self documented code"): every comment that restates code is deleted and
+replaced by naming/extraction. A comment survives only when it carries a *why* no name can hold
+(outside constraint, spec reference, a trap that yields plausible wrong numbers), cut to 1-2 lines.
+Baseline: `cargo test` 64 pass, clippy zero warnings, ~1,020 Rust comment lines + ~105 in `.sh`.
+
+Constraints: no behaviour change; error strings, serde field names, Tauri command/arg names
+unchanged (frontend IPC); items used outside an agent's file group are not renamed; `.sh` files
+get comment-line edits only, never code edits.
+
+- [x] A: `ssh/dimms.rs`, `dimms.sh`, `ssh/updates.rs`, `updates.sh`, `commands/updates.rs`
+- [x] B: `ssh/monitor/*`, `monitor.sh`
+- [x] C: `commands/monitor.rs`, `ssh/hostinfo.rs`, `ssh/collector.rs`, `ssh/exec.rs`, `commands/remote.rs`, `ssh/pty.rs`, `state.rs`, `ssh/client.rs`, `ssh/mod.rs`
+- [x] D: `ssh/sftp.rs`, `commands/sftp/*`, `commands/{connections,session,error}.rs`, `main.rs`, `secrets/*`, `storage/*`
+- [x] Merge, `cargo check` / `clippy --all-targets` / `test` (64 pass), review diff for behaviour drift
+
+## Review
+- Executed as 4 parallel agents in separate worktrees on disjoint file groups, applied uncommitted, then an independent read-only review of the whole diff: no behaviour change found (string literals compared by lexer, consts vs replaced literals, extracted helpers, loop labels, serde/Tauri names, `.sh` code lines byte-identical).
+- Result: Rust comment lines 1,019 → 67; `.sh` comment lines ~105 → 21. `cargo clippy --all-targets` zero warnings, `cargo test` 64 pass.
+- What remains is only *why* no name can hold: spec references (SMBIOS DSP0134), protocol constraints (SFTP setstat/RMDIR/lstat), shell traps (fish/csh, busybox), plausible-wrong-number traps, security reasoning, timing trade-offs. Explanations already in `tasks/lessons.md`/CLAUDE.md were deleted from code.
+- Review follow-ups applied: `FS_TYPES_WITHOUT_A_USAGE_BAR` → `EXCLUDED_FS_TYPES`, `newline_inside_previous_args` → `previous_row`, `carries_file_type_bits` → `has_bits_outside_permissions`.
+- Knowledge dropped: `hostinfo::parse_du` no longer notes that a folder whose name contains a tab or newline is left unsized (known gap, recorded here).
+- Not verified live (pure refactor, no behaviour change intended).
